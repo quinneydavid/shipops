@@ -27,6 +27,13 @@ READ_ONLY_VM_FIELDS = {"powerState", "host", "isLiveMigrateCapable", "isCrossClu
                        "guestTools", "links", "tenantId", "$reserved", "protectionPolicyState"}
 
 
+KVM_FEATURE = "HARDWARE_VIRTUALIZATION"      # v4 Vm.enabledCpuFeatures: nested virtualization; set only with the VM off
+
+
+def has_kvm(vm: dict[str, Any]) -> bool:
+    return KVM_FEATURE in (vm.get("enabledCpuFeatures") or [])
+
+
 class NutanixError(Exception):
     pass
 
@@ -44,6 +51,7 @@ class VmRequest:
     user_data: str
     description: str = ""
     storage_subnet_ext_id: str | None = None    # a second NIC on the storage network (NAS access without the firewall)
+    kvm: bool = False                           # needs.runtime.kvm: hardware virtualization for the guest (/dev/kvm)
 
 
 def _nic(subnet_ext_id: str, vmm_version: str, assign_ip: bool = True, mac: str | None = None) -> dict[str, Any]:
@@ -80,6 +88,7 @@ def build_vm_spec(req: VmRequest, vmm_version: str = "v4.0") -> dict[str, Any]:
         "memorySizeBytes": req.memory_gib * GIB,
         "isCpuHotplugEnabled": True,
         "machineType": "PC",
+        **({"enabledCpuFeatures": [KVM_FEATURE]} if req.kvm else {}),
         "cluster": {"$objectType": "vmm.v4.ahv.config.ClusterReference", "extId": req.cluster_ext_id},
         "bootConfig": {"$objectType": "vmm.v4.ahv.config.LegacyBoot", "bootOrder": ["DISK"]},
         "disks": [{
@@ -249,6 +258,18 @@ class PrismClient:
             body["numCoresPerSocket"] = 1
         if memory_gib is not None:
             body["memorySizeBytes"] = memory_gib * GIB
+        resp, _ = self.request("PUT", f"/api/vmm/{self.vmm}/ahv/config/vms/{ext_id}", body, etag=etag)
+        self.wait_task(resp)
+
+    def enable_kvm(self, ext_id: str) -> None:
+        """Full-object PUT adding HARDWARE_VIRTUALIZATION to enabledCpuFeatures. AHV takes it only with the VM OFF."""
+        vm, etag = self.get_vm(ext_id)
+        if has_kvm(vm):
+            return
+        if vm.get("powerState") not in (None, "OFF"):
+            raise NutanixError("hardware virtualization can only be set with the VM powered off")
+        body = {k: v for k, v in vm.items() if k not in READ_ONLY_VM_FIELDS}
+        body["enabledCpuFeatures"] = [*(vm.get("enabledCpuFeatures") or []), KVM_FEATURE]
         resp, _ = self.request("PUT", f"/api/vmm/{self.vmm}/ahv/config/vms/{ext_id}", body, etag=etag)
         self.wait_task(resp)
 

@@ -22,6 +22,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 from typing import Any, Callable
 
@@ -208,12 +209,15 @@ def status(settings, gh_factory: Callable[[], ghmod.GitHub] | None) -> dict[str,
 
 def _seed(gh: ghmod.GitHub, repo: str, template_path: str, run: Callable, message: str = "Start from the ShipOps project template",
           is_template: bool = True) -> bool:
-    """First commit = the template's files, or a publish snapshot (fresh history). False when main already exists."""
+    """First commit = the template's files, or a publish snapshot (fresh history). Main already there: False for a
+    template, the update (update_from_snapshot) for a publish snapshot."""
     try:
         gh.branch_sha(repo)
-        return False
+        has_main = True
     except ghmod.GitHubError:
-        pass
+        has_main = False
+    if has_main:
+        return False if is_template else update_from_snapshot(gh, repo, template_path, run, message)
     src = Path(os.path.expanduser(template_path))
     if is_template and not (src / "project.yaml").exists():
         raise ValueError(f"template not found at {src} (git.repo_helper.template_path)")
@@ -236,6 +240,75 @@ def _seed(gh: ghmod.GitHub, repo: str, template_path: str, run: Callable, messag
     finally:
         shutil.rmtree(work, ignore_errors=True)
     return True
+
+
+PUBLISH_BRANCH = "shipops-publish/"
+GREEN = {"success", "neutral", "skipped"}
+
+
+def update_from_snapshot(gh, repo: str, snapshot_path: str, run: Callable, message: str,
+                         wait_s: int = 600, sleep: Callable[[float], None] = time.sleep) -> dict[str, Any]:
+    """A repo that already has main (a public copy published before): the new snapshot becomes one commit on a
+    branch on top of main, a PR, and (CI green) a squash merge. Main stays protected; no force push, history kept.
+    Again with the same snapshot = the same branch and PR (finishes a merge that waited on CI)."""
+    src = Path(os.path.expanduser(snapshot_path))
+    branch = PUBLISH_BRANCH + (message.rsplit("@", 1)[-1] if "@" in message else src.name)[:40]
+    full = f"{gh.org}/{repo}"
+    open_prs = gh.api("GET", f"/repos/{full}/pulls?state=open&head={gh.org}:{branch}") or []
+    if not open_prs:
+        tok = gh.token(repositories=[repo], permissions={"contents": "write", "workflows": "write",
+                                                         "pull_requests": "write", "metadata": "read"})["token"]
+        auth = base64.b64encode(f"x-access-token:{tok}".encode()).decode()
+        work = Path(tempfile.mkdtemp(prefix="shipops-update-"))
+        try:
+            r = work / "r"
+            hdr = ["-c", f"http.extraHeader=Authorization: Basic {auth}"]
+            url = f"https://github.com/{full}.git"
+            res = run(["git", *hdr, "clone", "-q", "--depth", "1", url, str(r)], capture_output=True, text=True, timeout=300)
+            if res.returncode:
+                raise ghmod.GitHubError(f"update: clone failed: {(res.stderr or '').strip()[:200]}")
+            for p in r.iterdir():
+                if p.name != ".git":
+                    shutil.rmtree(p) if p.is_dir() and not p.is_symlink() else p.unlink()
+            shutil.copytree(src, r, ignore=shutil.ignore_patterns(".git"), dirs_exist_ok=True)
+            g = ["git", "-C", str(r)]
+            run(g + ["add", "-A"], capture_output=True, text=True, timeout=120)
+            if not run(g + ["status", "--porcelain"], capture_output=True, text=True, timeout=60).stdout.strip():
+                return {"updated": False, "note": "the public copy already matches this snapshot"}
+            for cmd in (g + ["switch", "-q", "-c", branch],
+                        g + ["-c", "user.name=ShipOps", "-c", "user.email=shipops@users.noreply.github.com",
+                             "commit", "-q", "-m", message],
+                        g + hdr + ["push", "-q", url, branch]):
+                res = run(cmd, capture_output=True, text=True, timeout=300)
+                if res.returncode:
+                    raise ghmod.GitHubError(f"update: {' '.join(cmd[3:5])} failed: {(res.stderr or '').strip()[:200]}")
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+        pr = gh.api("POST", f"/repos/{full}/pulls", {"title": message, "head": branch, "base": "main",
+                                                     "body": "New public snapshot, scanned by ShipOps."})
+    else:
+        pr = open_prs[0]
+    number, sha = pr["number"], pr["head"]["sha"]
+    out = {"updated": False, "pr": number, "pr_url": pr.get("html_url", "")}
+    waited = 0
+    while True:
+        runs = (gh.api("GET", f"/repos/{full}/commits/{sha}/check-runs") or {}).get("check_runs", [])
+        done = runs and all(c.get("status") == "completed" for c in runs)
+        if done:
+            bad = [c["name"] for c in runs if c.get("conclusion") not in GREEN]
+            if bad:
+                return {**out, "note": f"CI failed on the public copy ({', '.join(bad)}); not merged"}
+            break
+        if waited >= wait_s:
+            return {**out, "note": "CI still running on the public copy; publish again to merge when it passes"}
+        sleep(15)
+        waited += 15
+    gh.api("PUT", f"/repos/{full}/pulls/{number}/merge", {"sha": sha, "merge_method": "squash", "commit_title": message})
+    try:
+        gh.api("DELETE", f"/repos/{full}/git/refs/heads/{branch}")
+    except ghmod.GitHubError:
+        pass
+    return {**out, "updated": True}
 
 
 def create(settings, name: str, account: str | None = None, visibility: str | None = None,
@@ -290,12 +363,16 @@ def create(settings, name: str, account: str | None = None, visibility: str | No
             seeded = _seed(gh, name, seed_from, run, seed_message or "First public release", is_template=False)
         else:
             seeded = _seed(gh, name, settings.get("git.repo_helper.template_path", "~/projects/shipops-template"), run)
+        update = None
+        if isinstance(seeded, dict):
+            update, seeded = seeded, False
         try:
             gh.protect_main(name)
             protected, why = True, None
         except ghmod.GitHubError as exc:            # e.g. a private repo on a free personal account
             protected, why = False, str(exc)[:160]
         return {"ok": True, "repo": full, "visibility": t["visibility"], "owner": t["owner"], "existed": existed,
-                "seeded": seeded, "protected": protected, **({"protect_error": why} if why else {})}
+                "seeded": seeded, "protected": protected, **({"protect_error": why} if why else {}),
+                **(update or {})}
     except (ghmod.GitHubError, ValueError) as exc:
         return {"ok": False, "error": str(exc)[:300]}

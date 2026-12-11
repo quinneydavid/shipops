@@ -133,7 +133,7 @@ def wait_ssh(name: str, timeout: int = 900) -> None:
 
 # --- VM provisioning (shared by new and change) -------------------------------------------------------------
 def provision(name: str, settings: config.Settings, reg: registry.Registry, *, size_key: str, cluster: str | None,
-              idea: str, live: bool, show_spec: bool = False, check_capacity: bool = False) -> int:
+              idea: str, live: bool, show_spec: bool = False, check_capacity: bool = False, kvm: bool = False) -> int:
     size = settings.sizes()[size_key]
     start, top, _ = _base_ceiling(settings, size_key)          # runs at the base size, grows up to top (+ disk of size)
     client = prism(settings) if live or check_capacity else None
@@ -157,13 +157,15 @@ def provision(name: str, settings: config.Settings, reg: registry.Registry, *, s
         gate_host=settings.get("gate.host", ""), gate_user=settings.get("gate.user", ""),
         gate_port=settings.get("gate.port"),
         lab_repos=[r for r in settings.get("git.lab_repos") or [] if r != name],
-        install_claude=not from_golden, tmux_conf=servermenu.tmux_lines(settings)))
+        install_claude=not from_golden, tmux_conf=servermenu.tmux_lines(settings), kvm=kvm))
     spec = nutanix.build_vm_spec(nutanix.VmRequest(
         name=vm_name(settings, name), cluster_ext_id=c["ext_id"], subnet_ext_id=c["subnet_ext_id"],
         storage_container_ext_id=c["storage_container_ext_id"], image_ext_id=image_ext_id,
         vcpu=start["vcpu"], memory_gib=start["memory_gib"], disk_gib=size["disk_gib"],
-        user_data=user_data, description=f"shipops project {name}: {idea[:200]}"),
+        user_data=user_data, description=f"shipops project {name}: {idea[:200]}", kvm=kvm),
         vmm_version=settings.get("hypervisor.vmm_version", "v4.0"))
+    if spec.get("enabledCpuFeatures"):
+        print("kvm       hardware virtualization on (/dev/kvm, dev user in group kvm)")
     print(f"vm        {spec['name']} on {cluster_name}: {start['vcpu']} vCPU / {start['memory_gib']} GiB / "
           f"{size['disk_gib']} GiB (base size" + ("" if top == start else f"; grows up to {top['vcpu']} vCPU / {top['memory_gib']} GiB when it needs to") + ")")
     if not live:
@@ -175,7 +177,7 @@ def provision(name: str, settings: config.Settings, reg: registry.Registry, *, s
         print("DRY RUN. Re-run with --yes (and hypervisor.allow_create: true) to create the VM.")
         return 0
     assert client is not None
-    reg.update(name, cluster=cluster_name, size=size_key, state="creating")
+    reg.update(name, cluster=cluster_name, size=size_key, state="creating", **({"extra": {"kvm": True}} if spec.get("enabledCpuFeatures") else {}))
     reg.audit(ACTOR, "vm-create-start", name, cluster=cluster_name, size=size_key)
     vm_id = client.create_vm(spec)
     reg.update(name, vm_ext_id=vm_id, state="created")
@@ -212,7 +214,7 @@ def cmd_new(args, settings, reg) -> int:
         reg.create(name, owner=args.owner, harness=args.harness, model=args.model, size=args.size, state="idea",
                    workdir=f"~/shipops/{name}", extra={"idea": args.idea})
     rc = provision(name, settings, reg, size_key=args.size, cluster=args.cluster, idea=args.idea, live=live,
-                   show_spec=args.show_spec, check_capacity=args.check_capacity)
+                   show_spec=args.show_spec, check_capacity=args.check_capacity, kvm=args.kvm)
     if live and rc == 0 and settings.get("git.repo_helper.host"):
         res = repo_create(settings, name, args.account, args.visibility, args.owner)
         print(f"repo      {res.get('repo') if res.get('ok') else 'NOT created: ' + str(res.get('error'))}"
@@ -1370,6 +1372,8 @@ def main(argv: list[str] | None = None) -> int:
     n.add_argument("--yes", action="store_true")
     n.add_argument("--show-spec", action="store_true")
     n.add_argument("--check-capacity", action="store_true")
+    n.add_argument("--kvm", action="store_true",
+                   help="hardware virtualization from the first boot (/dev/kvm for emulators; same as needs.runtime.kvm)")
     n.add_argument("--sensitive", action="store_true", help="data must stay in the lab: local models only")
     n.add_argument("--own-vm", action="store_true", help="OpenCode on its own VM instead of the shared OpenCode host")
 

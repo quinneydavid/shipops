@@ -213,6 +213,7 @@ class VmUserData:
     gate_port: int | None = None
     lab_repos: list[str] = field(default_factory=list)   # git.lab_repos: the credential helper asks for read-only tokens
     tmux_conf: list[str] = field(default_factory=lambda: ["set -g mouse on", "set -g history-limit 50000"])   # vm.tmux_conf
+    kvm: bool = False            # needs.runtime.kvm / `shipops new --kvm`: the user joins group kvm (/dev/kvm)
 
 
 def _gate_block(cfg: "VmUserData") -> str:
@@ -238,13 +239,14 @@ def render(cfg: VmUserData) -> str:
         "hostname": cfg.name,
         "timezone": cfg.timezone,
         "apt": {"primary": [{"arches": ["default"], "uri": cfg.apt_mirror}]},
+        **({"groups": ["kvm"]} if cfg.kvm else {}),
         "package_update": True,
         "package_upgrade": True,
         "packages": sorted({"git", "tmux", "fzf", "curl", "jq", "python3-pip", "unattended-upgrades",
                             *cfg.extra_packages}),
         "users": [{
             "name": cfg.username,
-            "groups": ["sudo"],
+            "groups": ["sudo", "kvm"] if cfg.kvm else ["sudo"],
             "shell": "/bin/bash",
             "sudo": "ALL=(ALL) NOPASSWD:ALL",
             "lock_passwd": True,

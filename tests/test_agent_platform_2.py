@@ -40,7 +40,7 @@ def test_needs_extended_vocabulary_resolves():
     ({"models": [{"name": "x", "kind": "video"}]}, "kind one of"),
     ({"connections": [{"allow_from": "a", "allow_to": "b"}]}, "allow_from: X} or {allow_to"),
     ({"connections": [{"allow_to": "Bad Name!"}]}, "a project name"),
-    ({"integrations": [{"service": "fax"}]}, "integration 'fax'"),
+    ({"integrations": [{"service": "Fax Machine"}]}, "integration 'Fax Machine'"),
     ({"requests": ["no"]}, "requests: each a sentence"),
 ])
 def test_needs_extended_refusals(raw, needle):

@@ -106,11 +106,18 @@ carry work to another machine or session.
 - More entries, each made by ShipOps after the merge (the PR shows the difference):
   - `gpu: {priority: low|normal|high, on_demand: true}`: a GPU slot. On Kubernetes the facts then give the
     priorityClassName / runtimeClassName / resource limit to put in your manifests.
+  - `runtime: {kvm: true}`: hardware virtualization on this project VM (/dev/kvm, the dev user in group kvm), e.g.
+    for Android or other emulators. Turning it on stops the VM for a moment, so the owner approves it on the dashboard.
   - `models: [{name, kind: llm|tts|stt|embeddings|other, source, size_gib}]`: models in the AI gateway are added to
     this project's AI key; others go to the operator to put in the lab model store.
   - `connections: [{allow_from: <project|ns:namespace|lan|CIDR>, port}, {allow_to: <project|ns:namespace|host:port>, port}]`:
     in-cluster ones become network policies (a GitOps PR ShipOps opens), LAN ones firewall rules (via the operator).
   - `integrations: [{service: <name>, ...}]`: register the app with an existing lab service (e.g. an IPTV channel).
+  - `provides: [{service: <name>, port, keys_file}]`: this project offers a service to the others. Each project that
+    uses it gets its own key; ShipOps keeps `keys_file` (default /etc/<name>/keys) on this VM, one line per user:
+    `<project> sha256:<hex of the key>`. Check keys against it and reload it when it changes; you never see plain keys.
+  - `integrations: [{service: <name another project provides>}]`: use that service. ShipOps writes its address and
+    this project's key to `~/.config/shipops/<name>.env` (<NAME>_URL, <NAME>_KEY) and lists it in your facts.
   - `requests: ["<anything else, in words>"]`: becomes a "Needs you" item for the owner instead of a dead end.
 - Apps on this VM are internal only (LAN routes). Only apps deployed to Kubernetes may have `public: true` routes,
   which get a login in front (default admin; `login: [household]` etc.).

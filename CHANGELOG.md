@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.3.18 (11 Dec 2026)
+
+### Added
+- `shipops publish` now updates a public copy that already exists. It adds the new scanned snapshot as one commit
+  on a branch, opens a pull request, and squash-merges it when CI passes. Public history is kept, and the main
+  branch stays protected. If CI is still running, publish again to finish the merge.
+- A project can now offer a service to other projects with `needs.provides`. A project that names it in
+  `needs.integrations` gets its own API key and the service address in `~/.config/shipops/<service>.env`, and the
+  service is listed in its facts. ShipOps keeps a keys file on the provider VM with one SHA-256 hash per user, so
+  the provider never sees a plain key. When the two VMs are on different networks, ShipOps files a firewall request.
+- Projects can now declare `needs.runtime.kvm: true` to get hardware virtualization on their project VM, for
+  Android or other emulators. ShipOps sets the CPU feature with the VM briefly off, after the owner approves it on
+  the dashboard, then checks that `/dev/kvm` exists and that the dev user is in group `kvm`. `shipops new --kvm`
+  creates a VM with it from the first boot.
+
 ## 0.3.17 (11 Dec 2026)
 
 ### Added
