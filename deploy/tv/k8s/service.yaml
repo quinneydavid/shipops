@@ -1,0 +1,12 @@
+# Internal only. Route /tv/stream.m3u8 and /tv/seg/ to it from your reverse proxy (same host as the dashboard, so
+# the dashboard's TV button plays it same-origin), and point Dispatcharr/Plex at the playlist URL.
+apiVersion: v1
+kind: Service
+metadata:
+  name: shipops-tv
+  namespace: shipops-tv
+  labels: {app.kubernetes.io/name: shipops-tv}
+spec:
+  selector: {app.kubernetes.io/name: shipops-tv}
+  ports:
+    - {name: http, port: 8750, targetPort: http}

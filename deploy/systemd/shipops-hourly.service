@@ -1,0 +1,6 @@
+[Unit]
+Description=ShipOps hourly
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/shipops controller hourly --yes

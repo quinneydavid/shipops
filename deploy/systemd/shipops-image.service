@@ -1,0 +1,6 @@
+[Unit]
+Description=ShipOps image
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/shipops image build --yes

@@ -1,0 +1,29 @@
+<!doctype html><meta charset="utf-8"><title>Showroom 2</title>
+<style>html,body{margin:0;height:100%;background:#9fb4c4}canvas{display:block}</style>
+<script type="importmap">{"imports":{"three":"./vendor/three.module.min.js"}}</script>
+<script type="module">
+// every vehicle and character of the War Room on one floor, from ?view=front|back|side (&zoom=n to move in)
+import * as THREE from "./vendor/three.module.min.js";
+import { addEnvironment } from "./js/buildings.js";
+import { VEHICLES, loadModels, character } from "./js/models.js";
+import { helicopter, helipad } from "./js/life.js";
+import { harvesterModel } from "./js/harvest.js";
+const q = new URLSearchParams(location.search), view = q.get("view") || "front", zoom = +(q.get("zoom") || 7);
+const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true }); renderer.setSize(innerWidth, innerHeight);
+renderer.shadowMap.enabled = true; renderer.toneMapping = THREE.ACESFilmicToneMapping; renderer.outputColorSpace = THREE.SRGBColorSpace; document.body.appendChild(renderer.domElement);
+const scene = new THREE.Scene(); scene.background = new THREE.Color(0x9fb4c4);
+scene.add(new THREE.HemisphereLight(0xcfe3ff, 0x3a2a1a, 0.9)); const sun = new THREE.DirectionalLight(0xffe2b8, 2.2); sun.position.set(20, 30, 12); sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048); Object.assign(sun.shadow.camera, { left: -14, right: 14, top: 14, bottom: -14 }); scene.add(sun); await addEnvironment(renderer, scene);
+const ground = new THREE.Mesh(new THREE.PlaneGeometry(60, 60), new THREE.MeshStandardMaterial({ color: 0x7a8a6a })); ground.rotation.x = -Math.PI / 2; ground.receiveShadow = true; scene.add(ground);
+const models = await loadModels();
+const items = Object.keys(VEHICLES).map((k) => [k, VEHICLES[k](0x2fb8a8).root]);
+items.push(["helicopter", (() => { const g = new THREE.Group(); g.add(helipad().g); const h = helicopter().g; h.position.y = 0.15; g.add(h); return g; })()]);
+for (const [name, glow] of [["harvester (Claude)", 0xf2a93b], ["harvester (OpenCode)", 0x4da6e8]]) { const h = harvesterModel(0x8b6fd8, glow); h.setLoad(0.8); items.push([name, h.g]); }
+for (const k of ["soldier", "worker", "robot", "mech"]) { const c = character(models, k, 0x2fb8a8); if (!c) continue; c.mixer.update(0.5); items.push([k, c.root]); }
+items.forEach(([name, obj], i) => { obj.position.set((i % 5 - 2) * 3.4, 0, (Math.floor(i / 5) - 1) * 3.6); scene.add(obj);
+  const cv = document.createElement("canvas"); cv.width = 384; cv.height = 48; const x = cv.getContext("2d"); x.font = "bold 28px sans-serif"; x.fillStyle = "#111"; x.fillText(name, 8, 34);
+  const sp = new THREE.Sprite(new THREE.SpriteMaterial({ map: new THREE.CanvasTexture(cv), depthTest: false })); sp.scale.set(3.3, 0.42, 1); sp.position.set(obj.position.x + 0.6, 2.4, obj.position.z); scene.add(sp); });
+const cam = new THREE.OrthographicCamera(-zoom * innerWidth / innerHeight, zoom * innerWidth / innerHeight, zoom, -zoom, 0.1, 200);
+const d = { front: [20, 18, 20], back: [-20, 18, -20], side: [24, 10, 0.01] }[view]; cam.position.set(...d); cam.lookAt(+(q.get("x") || 0), 0.6, +(q.get("z") || 0));
+renderer.render(scene, cam); document.title = "ready";
+</script>

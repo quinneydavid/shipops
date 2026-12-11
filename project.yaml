@@ -1,0 +1,32 @@
+# What this project is. The agent keeps it current; ShipOps reads it. Never put secret values here.
+name: shipops
+owner: personal
+runs_on: core              # ShipOps itself runs in core k8s (ns shipops); this VM is where it is built
+reach: home
+access: owner_only
+code: publish_later        # Apache-2.0, meant to go public once lab names are out of code and tests
+data: normal
+harness: claude
+model: opus
+secrets: []
+needs:
+  gpu: {priority: low, on_demand: true}                  # ShipOps TV renderer: Chromium + NVENC, only while someone watches
+  models:
+    - {name: speaches-ai/Kokoro-82M-v1.0-ONNX, kind: tts, source: https://huggingface.co/speaches-ai/Kokoro-82M-v1.0-ONNX, size_gib: 1}  # TV caster voices
+  connections:
+    - {allow_from: ns:iptv, port: 8750}                  # Dispatcharr tunes the TV stream (shipops-tv service)
+    - {allow_from: ns:iptv, port: 8740}                  # Dispatcharr reads the TV guide (/tv/guide.xml on the dashboard)
+    - {allow_to: ns:iptv, port: 9191}                    # ShipOps adds the channel through Dispatcharr's API
+  integrations:
+    # ShipOps adds the channel itself when settings name a provider (Settings > Integrations); addresses as Dispatcharr
+    # reaches them in-cluster
+    - {service: iptv, channel: "ShipOps War Room", tvg_id: shipops.war-room,
+       stream: "http://shipops-tv.shipops.svc.cluster.local:8750/tv/stream.ts",
+       guide: "http://shipops.shipops.svc.cluster.local:8740/tv/guide.xml",
+       logo: "http://shipops.shipops.svc.cluster.local:8740/static/tv/logo.png"}
+release:
+  version_file: pyproject.toml
+  registries: [harbor]
+  images:
+    - {name: shipops, dockerfile: deploy/k8s/Dockerfile}      # dashboard, gate, controller jobs
+    - {name: shipops-tv, dockerfile: deploy/tv/Dockerfile}    # ShipOps TV renderer (GPU)

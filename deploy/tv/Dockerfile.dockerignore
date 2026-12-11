@@ -1,0 +1,9 @@
+# Build context is the repo root; the image needs only the package, its metadata and the ICD files.
+*
+!pyproject.toml
+!README.md
+!LICENSE
+!shipops/
+!deploy/tv/icd/
+**/__pycache__
+**/*.pyc

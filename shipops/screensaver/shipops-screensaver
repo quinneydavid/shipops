@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+# shipops-screensaver: the War Room as your screensaver (Hyprland / Omarchy, any Chromium-family browser).
+#
+#   shipops-screensaver          start (hypridle on-timeout); falls back to Omarchy's own screensaver when ShipOps
+#                                cannot be reached (away from home, offline) or no browser is found
+#   shipops-screensaver stop     close it (the War Room's Close button does the same)
+#   shipops-screensaver setup    open the War Room in a normal window of the screensaver's own browser profile,
+#                                so you can sign in once (the sign-in cookie stays in that profile)
+#
+# Config: ~/.config/shipops/screensaver.env
+#   SHIPOPS_URL=https://shipops.example.org          # your dashboard, or its screensaver address (required)
+#   SHIPOPS_SCREENSAVER_KEY=ssk_...                  # screensaver key (the installer download sets both): no sign-in
+#   SHIPOPS_SCREENSAVER_BROWSER=chromium             # optional; default: first of chromium, google-chrome-stable, brave
+#   SHIPOPS_SCREENSAVER_FALLBACK=omarchy-launch-screensaver   # optional; "none" = no fallback
+#   SHIPOPS_SCREENSAVER_KEY_CLOSES=1                 # default 1: any key closes it (mouse moves and clicks do not);
+#                                                    # 0 = only the Close button / `shipops-screensaver stop`
+#
+# Any key closes it: while it runs, Hyprland is put in a temporary key mode (submap) whose only binding is "any key ->
+# shipops-screensaver stop". Set at runtime with hyprctl, nothing in ~/.config/hypr changes; the mode ends with the
+# first key, when the window closes any other way (checked every second), or on a config reload.
+set -uo pipefail
+
+CONF="${XDG_CONFIG_HOME:-$HOME/.config}/shipops/screensaver.env"
+PROFILE="${XDG_DATA_HOME:-$HOME/.local/share}/shipops-screensaver"
+CLASS=shipops-screensaver
+[ -f "$CONF" ] && . "$CONF"
+URL="${SHIPOPS_URL:-}"
+KEYQ=""; [ -n "${SHIPOPS_SCREENSAVER_KEY:-}" ] && KEYQ="?k=$SHIPOPS_SCREENSAVER_KEY"   # becomes a cookie, then leaves the address
+FALLBACK="${SHIPOPS_SCREENSAVER_FALLBACK:-omarchy-launch-screensaver}"
+
+browser() {
+  for b in ${SHIPOPS_SCREENSAVER_BROWSER:-} chromium google-chrome-stable brave; do
+    command -v "$b" >/dev/null 2>&1 && { echo "$b"; return; }
+  done
+}
+
+fallback() {
+  [ "$FALLBACK" != "none" ] && command -v "$FALLBACK" >/dev/null 2>&1 && exec "$FALLBACK"
+  exit 0
+}
+
+running() { pgrep -f -- "--user-data-dir=$PROFILE" >/dev/null 2>&1; }
+
+SUBMAP=shipops-saver
+KEYS="${SHIPOPS_SCREENSAVER_KEY_CLOSES:-1}"
+keys_on() {
+  [ "$KEYS" = 1 ] && command -v hyprctl >/dev/null 2>&1 || return 0
+  hyprctl --batch "keyword submap $SUBMAP ; keyword bind ,catchall,exec,$0 stop ; keyword submap reset" >/dev/null 2>&1 &&
+    hyprctl dispatch submap "$SUBMAP" >/dev/null 2>&1
+}
+keys_off() { command -v hyprctl >/dev/null 2>&1 && hyprctl dispatch submap reset >/dev/null 2>&1; return 0; }
+watch_keys() {     # the window closed another way (lock screen, crash): never leave the keyboard in the key mode
+  for _ in $(seq 1 20); do running && break; sleep 0.5; done
+  while running; do sleep 1; done
+  keys_off
+}
+
+case "${1:-start}" in
+  stop)
+    keys_off
+    pkill -f -- "--user-data-dir=$PROFILE" 2>/dev/null || true
+    ;;
+  setup)
+    [ -n "$URL" ] || { echo "set SHIPOPS_URL in $CONF first"; exit 1; }
+    B=$(browser) || true; [ -n "${B:-}" ] || { echo "no Chromium-family browser found"; exit 1; }
+    echo "Sign in in the window that opens, then close it. The screensaver reuses this sign-in."
+    exec "$B" --user-data-dir="$PROFILE" --no-first-run --ozone-platform-hint=auto "$URL/$KEYQ#/war"
+    ;;
+  start)
+    pidof hyprlock >/dev/null 2>&1 && exit 0            # locked: nothing to show
+    running && exit 0                                    # already up
+    [ -n "$URL" ] || fallback
+    B=$(browser) || true; [ -n "${B:-}" ] || fallback
+    # Reachable within 3 s (any HTTP answer counts: the sign-in redirect is fine), else the usual screensaver.
+    curl -s -o /dev/null --max-time 3 "$URL/healthz" || curl -s -o /dev/null --max-time 3 "$URL/" || fallback
+    "$B" --user-data-dir="$PROFILE" --class="$CLASS" --app="$URL/$KEYQ#/war?broadcast=1&saver=1" --kiosk \
+      --no-first-run --noerrdialogs --disable-session-crashed-bubble --disable-infobars \
+      --autoplay-policy=no-user-gesture-required --ozone-platform-hint=auto >/dev/null 2>&1 &
+    disown
+    if keys_on && [ "$KEYS" = 1 ]; then (setsid "$0" _watch_keys >/dev/null 2>&1 &); fi
+    ;;
+  _watch_keys)
+    watch_keys
+    ;;
+  *)
+    echo "usage: shipops-screensaver [start|stop|setup]"; exit 2
+    ;;
+esac

@@ -1,0 +1,188 @@
+# shipops.example.yaml: copy to ~/.config/shipops/shipops.yaml (keep the real one in a PRIVATE repo).
+# Secrets are references only: env:NAME, file:/path, vault:mount/path#KEY. Never paste a value here.
+
+hypervisor:
+  adapter: nutanix-v4
+  endpoint: https://prism-central.example.com:9440
+  username: env:PRISM_USERNAME
+  password: env:PRISM_PASSWORD
+  verify_tls: true
+  vmm_version: v4.0          # v4.0 .. v4.3; NIC field names differ between v4.0 and v4.1+
+  allow_create: false          # set true once the dry run looks right
+  vm_name_prefix: shipops-
+  clusters:                    # placement picks the one with most free memory unless --cluster is given
+    cluster-a:
+      ext_id: 00000000-0000-0000-0000-000000000000
+      subnet_ext_id: 00000000-0000-0000-0000-000000000000          # the build/development subnet
+      storage_container_ext_id: 00000000-0000-0000-0000-000000000000
+      image_ext_id: 00000000-0000-0000-0000-000000000000           # Ubuntu cloud image (golden image later)
+  sizes:
+    s: {vcpu: 4, memory_gib: 8, disk_gib: 40}
+    m: {vcpu: 8, memory_gib: 16, disk_gib: 80}
+    l: {vcpu: 16, memory_gib: 32, disk_gib: 120}
+    floor: {vcpu: 1, memory_gib: 2}   # warm size (nightly shrink)
+  # A project's size is its ceiling. Every VM runs at vm.base_size and grows one step (s -> m -> l) only while an
+  # agent works and the VM is short of CPU or memory for autoscale.pressure_ticks checks in a row.
+
+vm:
+  timezone: UTC
+  base_size: s                      # the size every project VM runs at (see hypervisor.sizes)
+  # tmux_conf: ["set -g mouse on", "set -g history-limit 50000"]   # added to ~/.tmux.conf where the user has not set them
+  apt_mirror: http://archive.ubuntu.com/ubuntu
+
+git:
+  author_name: your-github-user
+  author_email: 12345+your-github-user@users.noreply.github.com
+  # org: example-org
+  # app_owner: example-org     # account or org that owns ShipOps' GitHub App (default git.org; chosen on /setup/github-app)
+  # app_display_name: ShipOps  # the App's name on GitHub (must be unique on GitHub)
+  # repo_helper:
+  #   host: app                 # ShipOps' own GitHub App creates repos (/setup/github-app); or local / an SSH host for
+  #                             # the legacy helper with the owner's gh login (deploy/repo-helper, private, org only)
+  #   template_path: ~/src/shipops-template   # pushed as the first commit of every new repo
+  # owners:                     # who a project belongs to, and where its private and public repos go (first = default)
+  #   personal: {private: [my-org], public: [my-user], label: Personal, tone: blue}   # tone: blue|violet|gold|ok
+  #   work: {private: [my-work-user], public: [work-org, other-work-org]}
+  # default_owner: personal     # `shipops new x --owner work --public` -> work-org/x
+  # accounts:                   # kind per account (org unless listed); a personal account needs a gh login to create
+  #   my-user: {kind: user, gh_config_dir: ~/.config/gh}                      # repos (GitHub Apps cannot)
+  #   my-work-user: {kind: user, token: vault:secret/shipops#GITHUB_TOKEN_MY_WORK_USER, token_expires: '2027-01-01'}
+  #                             # fine-grained token, Administration read/write, used ONLY to create empty repos
+  # lab_repos: [gitops, infra]  # GitOps/infra repos every project may open PRs in (token + merge guard)
+  # apply_repos: [infra]        # merged PRs here must also be applied before PRs that depend on them merge
+
+access:
+  owner_ssh_keys: []           # your own public keys (authorized_keys lines), so you can SSH in directly, e.g.
+  #  - ssh-ed25519 AAAAC3Nza<rest of your key> you@laptop
+  #  - from="<the one address it may come from>" ssh-ed25519 AAAAC3Nza<rest> a key limited to one machine
+  levels:                      # access choice -> identity-provider group
+    owner_only: admin
+    owner_and_partner: household
+    everyone: user
+  never_groups: [service]
+
+vault:
+  addr: https://vault.example.com
+  token_file: ~/.vault-token
+
+state:
+  registry_path: ~/.local/share/shipops/registry.db
+dashboard:
+  public_url: https://shipops.example.org   # sign-in links are handed out as <public_url>/l/<code> (short; the
+                                            # dashboard redirects to the full Claude URL for 30 min). Omit = full URL.
+opencode_host:                              # optional: one shared host for OpenCode projects (Paseo workspaces)
+  ssh: opencode-host                        # ~/.ssh/config entry
+  root: ~/shipops
+  # run_as: someuser                        # the account that owns the Paseo daemon, if not the SSH login (sudo -n)
+pipeline:                                   # optional: live CI/CD view (commit -> PR -> checks -> image -> deployed -> live)
+  poll_seconds: 60                          # per project; never below 60. GitHub data comes from the git.app_* App (read-only)
+  registry_url: https://registry.example.com          # OCI distribution API (Harbor or any v2 registry); omit = image step skipped
+  registry_project: apps                    # image = <registry_project>/<project> unless set per project
+  registry_credential: env:REGISTRY_PULL    # reference to "user:password" (e.g. a pull-only robot account) or a bearer token
+  # registry_link: https://registry.example.com/ui/{image}/{tag}   # optional link on the image step
+  # tag_formats: ["{sha}", "{short}", "sha-{short}"]               # tags tried for a commit (default)
+  kubeconfig: ~/.kube/shipops-readonly.yaml # READ-ONLY access to Flux objects (get only); omit = deploy step skipped
+  # kube_context: core
+  gitops_namespace: flux-system
+  projects:                                 # per project; anything left out uses the defaults above
+    example-app:
+      live_url: https://example-app.example.org/healthz   # probed with a GET; 2xx/3xx (or 401/403 from a sign-in proxy) = live
+      # repo: example-org/example-app                     # default: the project's registry record, else git.org/<name>
+      # image: apps/example-app
+      # gitops: {kind: HelmRelease, name: example-app, namespace: flux-system}   # default: Kustomization <name>
+import:                                     # optional: `shipops import` finds apps that already exist (read-only)
+  github_owners: [example-org]              # default: [git.org]; `gh` must be logged in
+  gitops_path: ~/src/gitops                 # local checkout of the GitOps repo; omit = repos only
+  apps_dirs: [kubernetes/apps]              # the folder below this names the cluster (also the kube context)
+  internet_suffixes: [.example.org]         # hosts under these are reachable from the internet
+  # internet_host_files: [platform/tunnel/config.yaml]   # files whose `hostname:` values are internet hosts
+  # aliases: {example-app: [example-app-server]}          # images not named after their repo
+  # ignore: [gitops, infra]                               # repos never offered
+  # overrides: {legacy-app: {live_url: https://legacy.example.org, runs_on: vm}}   # apps outside GitOps
+secrets:                                    # where ShipOps keeps its OWN credentials (GitHub App key, account tokens)
+  store: file:~/.config/shipops/secrets     # or vault:secret/shipops (written with an AppRole below)
+  # writer: {role_id: file:~/.config/vault-writer/role-id, secret_id: file:~/.config/vault-writer/secret-id}
+image:                                      # optional: what every project VM starts with (golden image, rebuilt nightly)
+  # tools: [docker, gh, node, uv, yq, gitleaks, trufflehog]   # default: all; each is version-checked by the smoke test
+  # packages: [git, tmux, curl, jq, ...]                      # Ubuntu packages; default: ShipOps' common list
+dns:                                        # optional: <project>.<domain> names for project VMs
+  provider: firewalla-api                   # the router names each device after its project (or dnsmasq-ssh + host)
+  domain: lan
+  firewalla:
+    api_domain: example.firewalla.net       # MSP portal domain
+    box: 00000000-0000-0000-0000-000000000000
+    token: vault:secret/shipops#FIREWALLA_API_KEY
+backup:                                     # optional: VM backups - one policy for every project VM, opt-out per project
+  provider: none                            # hycu | none
+  # hycu: {url: https://hycu.example.internal:8443, api_key: env:HYCU_API_KEY, policy: Daily-7days, exclude_policy: Exclude}
+release:                                    # optional: release to live (after the owner's "release X.Y.Z")
+  build:                                    # the lab build service (Shipwright): one Build per image, named like the image
+    namespace: build
+    kubeconfig: in-cluster                  # the pod's service account (get Builds, create/get BuildRuns there); or a path
+    registry: registry.example.com/apps     # lab images = <registry>/<image name>
+  label_prefix: shipops.dev/                # labels on build runs (<prefix>build, <prefix>version, ...)
+  deploy_repo: gitops                       # in git.org: the deploy PR (image -> version@digest) is opened here
+  clusters:                                 # read-only: "live" = a Ready pod runs the built digest
+    main: in-cluster                        # by the project's runs_on/context; a cluster not listed = not checked
+    # other: ~/.config/shipops/other.kubeconfig
+  live_timeout_hours: 2                     # merged but not running after this -> "stuck" (red on the dashboard)
+
+merge:                                      # optional: what the merge gate refuses
+  owner_only_labels: [owner-only]           # PRs with these labels are merged by the owner directly, never by ShipOps
+gitops:                                     # optional: projects change their own deploy config (`shipops gitops-pr`)
+  repo: gitops                              # in git.org; default release.deploy_repo
+  project_paths: ["kubernetes/apps/*/{project}", "kubernetes/apps/*/*/{project}"]   # new folders a project may create
+  shared_files: ["**/kustomization.yaml"]   # only the line naming the project's own folder may change here
+  # reviewers: [your-login]
+# projects:                                 # when discovery gets a project's folders wrong
+#   shop: {scope: {paths: [kubernetes/apps/main/shop], namespaces: [shop]}}
+observe:                                    # optional: read-only view of a project's own workloads (`shipops observe`)
+  clusters:                                 # a read-only ServiceAccount per cluster: no Secrets, no ConfigMaps, no exec
+    main: {server: "https://kubernetes.default.svc", ca_file: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt,
+           vault_role: k8s-main/creds/shipops-observe}     # 1 h token from Vault's Kubernetes secrets engine
+    # other: {server: "https://192.0.2.10:6443", ca: "-----BEGIN CERTIFICATE-----...", token_file: /run/secrets/other-token}
+  log_tail_max: 300
+agent:                                      # optional: extra standards appended to the agent guide on every project VM
+  standards:                                # <PRODUCT> = the project's product name (project.yaml product_name, else name)
+    - name: product-language                # a project opts out with `agent_standards: false` in its project.yaml
+      text: |
+        # Product language standard
+        <PRODUCT> is enterprise software. Every string a user reads is short, precise and professional.
+facts:                                      # optional: what project agents are told (`shipops facts`, ~/.config/shipops/facts.md)
+  services:
+    - {name: Object storage (S3), url: "http://s3.example.internal:9000", from: [k8s, vm]}
+  clusters:
+    main: {route_domain: example.internal, note: internal only}
+needs:                                      # optional: where projects' declared needs go (project.yaml `needs:`)
+  gpu:                                      # needs.gpu: a GPU slot (Kubernetes); otherwise a request for the operator
+    priority_classes: {low: gpu-low, normal: gpu-normal, high: gpu-high}
+    runtime_class: nvidia
+    note: "on demand = replicas 0 when idle; the GPU node is shared"
+  models:
+    gateway: [bge-m3, whisper]              # needs.models in the AI gateway: added to the project's key
+  integrations:                             # needs.integrations: lab services a project can register with
+    iptv: {note: "the operator adds a custom channel"}
+  storage:
+    volumes: {fast: /volume1, bulk: /volume2}   # NAS volumes by speed: fast = databases/app files, bulk = big content
+    # policy: {vm: {content: [nfs, fast]}}      # override where a use goes, per runtime (vm | k8s | docker)
+publish:                                    # optional: `shipops publish <name>` (fresh public repo after scans)
+  # gitleaks_config: ~/.config/gitleaks/rules.toml     # your own gitleaks rules (default rules otherwise)
+  forbidden: ['example\.internal', '\bmy-build-host\b']  # regexes that must never go public (private IPs and *.lan always)
+  exclude: [.shipops/]                      # paths left out of the public snapshot
+tv:                                         # optional: ShipOps TV
+  # discreet_owners: [work]                 # those owners' projects show name, stage and busy label only
+  llm_key: env:LITELLM_TV_KEY               # Vera's colour lines (local model, low-rate key)
+  # voice: {model: speaches-ai/Kokoro-82M-v1.0-ONNX, rook: am_michael, vera: bf_emma}   # caster voices (same key); enabled: false = off
+  stream_url: /tv/stream.m3u8               # shows the War Room's TV button; route /tv/stream.m3u8 + /tv/seg/ to the TV service
+  stream:                                   # `shipops tv serve` (SHIPOPS_TV_* env vars win; the container uses those)
+    kiosk_url: https://shipops.example.org/#/war?broadcast=1
+    encoder: h264_nvenc
+    idle: 300
+gate:                                       # how project VMs reach ShipOps (forced-command SSH)
+  # cli_allow: [list, status, change]       # operator keys (`shipops gate-cli-key`): allowed commands
+  steward: [shipops]                        # optional: this project's agent runs ShipOps for every project (`shipops ops ...`)
+  # steward_allow: [list, show, audit, change, repair]   # default: see + routine, lab changes on the owner's `run <command>`
+menu:                                       # optional: the server menu on the steward VM (ssh -A to it shows it)
+  # subnet_prefix: 24                       # VMs outside the steward VM's subnet get a firewall request (port 22)
+  # firewall_file: stacks/firewall/ssh.tf   # named in that request: where the line goes
+  # firewall_map: ssh_targets               # ...and in which map (project = "ip")

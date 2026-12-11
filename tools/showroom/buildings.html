@@ -1,0 +1,29 @@
+<!doctype html><meta charset="utf-8"><title>Showroom</title>
+<style>html,body{margin:0;height:100%;background:#9fb4c4}canvas{display:block}</style>
+<script type="importmap">{"imports":{"three":"./vendor/three.module.min.js"}}</script>
+<script type="module">
+// every building type + its rooftop details, finished or half-built (?half=1), from ?view=front|back|left|top
+import * as THREE from "./vendor/three.module.min.js";
+import { BUILDERS, addEnvironment } from "./js/buildings.js";
+import { addDetails } from "./js/world.js";
+const q = new URLSearchParams(location.search), view = q.get("view") || "front", half = q.get("half") === "1";
+const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true }); renderer.setSize(innerWidth, innerHeight);
+renderer.shadowMap.enabled = true; renderer.toneMapping = THREE.ACESFilmicToneMapping; renderer.outputColorSpace = THREE.SRGBColorSpace; document.body.appendChild(renderer.domElement);
+const scene = new THREE.Scene(); scene.background = new THREE.Color(0x9fb4c4);
+scene.add(new THREE.HemisphereLight(0xcfe3ff, 0x3a2a1a, 0.9)); const sun = new THREE.DirectionalLight(0xffe2b8, 2.2); sun.position.set(30, 50, 18); sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048); Object.assign(sun.shadow.camera, { left: -30, right: 30, top: 30, bottom: -30, far: 140 }); scene.add(sun);
+await addEnvironment(renderer, scene);
+const ground = new THREE.Mesh(new THREE.PlaneGeometry(80, 80), new THREE.MeshStandardMaterial({ color: 0x7a8a6a })); ground.rotation.x = -Math.PI / 2; ground.receiveShadow = true; scene.add(ground);
+const kinds = Object.keys(BUILDERS); let seed = 7; const rng = () => ((seed = (seed * 1664525 + 1013904223) >>> 0) / 2 ** 32);
+kinds.forEach((k, i) => {
+  const g = new THREE.Group(), body = new THREE.Group(); g.add(body);
+  BUILDERS[k](body, 0x8a8478, rng); addDetails(body, k, rng, 0x2fb8a8);
+  if (half) body.scale.y = 0.5;
+  g.position.set((i % 3 - 1) * 9, 0, (Math.floor(i / 3) - 1) * 9); scene.add(g);
+  const c = document.createElement("canvas"); c.width = 256; c.height = 48; const x = c.getContext("2d"); x.font = "bold 30px sans-serif"; x.fillStyle = "#111"; x.fillText(k, 8, 34);
+  const sp = new THREE.Sprite(new THREE.SpriteMaterial({ map: new THREE.CanvasTexture(c), depthTest: false })); sp.scale.set(4, 0.75, 1); sp.position.set(g.position.x, 6.5, g.position.z); scene.add(sp);
+});
+const cam = new THREE.OrthographicCamera(-16 * innerWidth / innerHeight, 16 * innerWidth / innerHeight, 16, -16, 0.1, 300);
+const d = { front: [40, 40, 40], back: [-40, 40, -40], left: [-40, 30, 40], top: [0.01, 60, 0.01] }[view]; cam.position.set(...d); cam.lookAt(0, 1.5, 0);
+renderer.render(scene, cam); document.title = "ready";
+</script>

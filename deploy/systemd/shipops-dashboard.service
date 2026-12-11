@@ -1,0 +1,15 @@
+[Unit]
+Description=ShipOps dashboard (read-only; sign-in happens at the reverse proxy)
+After=network-online.target
+
+[Service]
+# Site settings (kept in your private config, not in this repo), e.g.:
+#   SHIPOPS_WEATHER=<lat>,<lon>,<Area/Timezone>   (a city centre, never a home address)
+#   SHIPOPS_ALLOW_CIDRS=<the reverse proxy's network>
+EnvironmentFile=-%h/.config/shipops/dashboard.env
+ExecStart=%h/.local/bin/shipops dashboard --host 0.0.0.0 --port 8740
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

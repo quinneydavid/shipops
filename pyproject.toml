@@ -1,0 +1,27 @@
+[project]
+name = "shipops"
+version = "0.3.17"
+description = "One VM per coding project: from idea to deployed app with an AI coding agent"
+license = {text = "Apache-2.0"}
+requires-python = ">=3.11"
+dependencies = ["PyYAML>=6", "starlette>=0.40", "uvicorn>=0.30"]
+
+[project.optional-dependencies]
+test = ["pytest>=8", "httpx>=0.27"]   # httpx: starlette TestClient
+tv = ["playwright==1.58.0"]      # ShipOps TV renderer (shipops tv render/check); the container image installs it
+
+[project.scripts]
+shipops = "shipops.cli:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["shipops"]
+
+[tool.setuptools.package-data]
+shipops = ["web/static/**/*", "screensaver/*"]          # everything the dashboard serves, nested folders included (vendor/three-addons, models)
+
+[tool.pytest.ini_options]
+pythonpath = ["."]       # `uv run pytest` and `python -m pytest` both find tests/

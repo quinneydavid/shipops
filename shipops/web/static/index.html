@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#161b22">
+<title>ShipOps</title>
+<link rel="stylesheet" href="/static/app.css">
+<script>try { const t = localStorage.getItem("shipops-theme"); if (t) document.documentElement.dataset.theme = t; } catch (e) {}</script>
+</head>
+<body>
+<header class="top">
+  <a class="brand" href="#/board"><span class="mark" id="mark" aria-hidden="true"></span>ShipOps</a>
+  <nav aria-label="Main">
+    <a href="#/board" data-nav="board"><span class="ic" data-icon="home"></span><span>Home</span></a>
+    <a href="#/list" data-nav="list"><span class="ic" data-icon="list"></span><span>Projects</span></a>
+    <a href="#/sessions" data-nav="sessions"><span class="ic" data-icon="play"></span><span>Sessions</span></a>
+    <a href="#/builds" data-nav="builds"><span class="ic" data-icon="box"></span><span>Builds</span></a>
+    <a href="#/war" data-nav="war" class="war-link"><span class="ic" data-icon="map"></span><span>War Room</span></a>
+    <a href="#/settings" data-nav="settings"><span class="ic" data-icon="gear"></span><span>Settings</span></a>
+  </nav>
+  <div class="right">
+    <span id="demo" class="demo" hidden>Demo data</span>
+    <button id="tvbtn" class="btn ghost sm tvbtn" hidden aria-label="Watch ShipOps TV"><span class="ic" data-icon="tv"></span><span>TV</span></button>
+    <span id="live" class="live" title="Refreshes every 15 seconds"><i></i><span>live</span></span>
+    <button id="theme" class="iconbtn" aria-label="Switch light or dark theme"></button>
+  </div>
+</header>
+<main id="app" aria-live="polite"></main>
+<div id="war" hidden></div>
+<script type="importmap">{"imports":{"three":"/static/vendor/three.module.min.js"}}</script>
+<script type="module" src="/static/js/app.js"></script>
+</body>
+</html>

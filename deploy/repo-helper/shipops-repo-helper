@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# shipops-repo-helper: create a private project repo from the template, give the GitHub App access, protect main.
+# Runs on the host that holds the owner's `gh` login (ShipOps calls it over SSH). One job only; refuses anything
+# that is not a private repo in the configured org.
+#   shipops-repo-helper create <name>
+# Settings (env): SHIPOPS_ORG, SHIPOPS_TEMPLATE (repo name in the org), SHIPOPS_APP_INSTALLATION (id),
+#                 GH_CONFIG_DIR (which gh login to use).
+set -euo pipefail
+cmd=${1:-}; name=${2:-}
+: "${SHIPOPS_ORG:?}" "${SHIPOPS_TEMPLATE:?}" "${SHIPOPS_APP_INSTALLATION:?}"
+[ "$cmd" = create ] || { echo '{"ok":false,"error":"usage: create <name>"}'; exit 2; }
+[[ "$name" =~ ^[a-z][a-z0-9-]{1,30}[a-z0-9]$ ]] || { echo '{"ok":false,"error":"bad name"}'; exit 2; }
+repo="$SHIPOPS_ORG/$name"
+if gh api "repos/$repo" --jq .private >/dev/null 2>&1; then
+  [ "$(gh api "repos/$repo" --jq .private)" = true ] || { echo '{"ok":false,"error":"repo exists and is public"}'; exit 1; }
+  existed=true
+else
+  gh repo create "$repo" --private --template "$SHIPOPS_ORG/$SHIPOPS_TEMPLATE" >/dev/null
+  existed=false
+fi
+repo_id=$(gh api "repos/$repo" --jq .id)
+# GitHub only lets a classic token or the web UI change an App's repositories; a `gh` OAuth login gets 403.
+app=true
+gh api -X PUT "/user/installations/$SHIPOPS_APP_INSTALLATION/repositories/$repo_id" >/dev/null 2>&1 || app=false
+for _ in $(seq 1 30); do gh api "repos/$repo/branches/main" >/dev/null 2>&1 && break; sleep 2; done
+gh api -X PUT "repos/$repo/branches/main/protection" --input - >/dev/null <<JSON
+{"required_status_checks":{"strict":false,"contexts":["ci"]},"enforce_admins":false,
+ "required_pull_request_reviews":{"required_approving_review_count":0},"restrictions":null,
+ "allow_force_pushes":false,"allow_deletions":false}
+JSON
+hint=""
+[ "$app" = true ] || hint=",\"app_hint\":\"add $repo to the App: https://github.com/organizations/$SHIPOPS_ORG/settings/installations/$SHIPOPS_APP_INSTALLATION\""
+printf '{"ok":true,"repo":"%s","existed":%s,"app":%s,"protected":true%s}\n' "$repo" "$existed" "$app" "$hint"

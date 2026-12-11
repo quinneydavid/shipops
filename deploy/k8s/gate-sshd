@@ -1,0 +1,8 @@
+#!/bin/sh
+# Start the gate: a host key on the volume (made once, so VMs keep trusting it across restarts), then sshd.
+set -eu
+mkdir -p /data/.sshd /data/.ssh
+chmod 700 /data/.sshd /data/.ssh
+[ -f /data/.sshd/ssh_host_ed25519_key ] || ssh-keygen -q -t ed25519 -N "" -C shipops-gate -f /data/.sshd/ssh_host_ed25519_key
+touch /data/.ssh/authorized_keys2 && chmod 600 /data/.ssh/authorized_keys2
+exec /usr/sbin/sshd -D -e -f /etc/shipops/sshd_config

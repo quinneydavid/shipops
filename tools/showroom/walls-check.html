@@ -1,0 +1,46 @@
+<!doctype html><meta charset="utf-8"><title>Walls check</title>
+<script type="importmap">{"imports":{"three":"./vendor/three.module.min.js"}}</script>
+<script type="module">
+// Plans every route the War Room uses and drives the harvesters, then checks each point: crossing a base wall is
+// only allowed through that base's gate opening, and the river only on the bridge. Prints violations.
+import * as THREE from "./vendor/three.module.min.js";
+import { buildWorld } from "./js/world.js";
+import { ZONES } from "./js/war3d.js";
+import { createHarvesters } from "./js/harvest.js";
+const scene = new THREE.Scene(), world = buildWorld(scene, ZONES);
+const GW = 1.8, RIVER_X = 4.5, gateSide = { core: ["+z", -15.5], yard: ["-z", -6], edge: ["+z", 14], lab: ["-z", 14] };
+const zoneOf = (x, z) => Object.keys(ZONES).find((k) => Math.abs(x - ZONES[k].x) < ZONES[k].w / 2 && Math.abs(z - ZONES[k].z) < ZONES[k].d / 2);
+function crossOK(k, x, z) {            // when entering/leaving zone k at (x,z): must be inside the gate opening
+  const q = ZONES[k], [side, at] = gateSide[k]; const alongX = side.endsWith("z");
+  const onSide = side === "+z" ? Math.abs(z - (q.z + q.d / 2)) < 0.5 : side === "-z" ? Math.abs(z - (q.z - q.d / 2)) < 0.5 : side === "+x" ? Math.abs(x - (q.x + q.w / 2)) < 0.5 : Math.abs(x - (q.x - q.w / 2)) < 0.5;
+  return onSide && Math.abs((alongX ? x : z) - at) < GW / 2 - 0.1;
+}
+const nearCliff = (x, z, k) => { const q = ZONES[k]; return Math.abs(x - q.x) < q.w / 2 + 0.6 && Math.abs(z - q.z) < q.d / 2 + 0.6; };
+function check(label, pts) {
+  const bad = []; let prevZ = zoneOf(pts[0].x, pts[0].z);
+  for (let i = 1; i < pts.length; i++) { const a = pts[i - 1], b = pts[i], n = Math.ceil(a.distanceTo(b) / 0.1);
+    for (let s = 1; s <= n; s++) { const x = a.x + (b.x - a.x) * s / n, z = a.z + (b.z - a.z) * s / n, zn = zoneOf(x, z);
+      if (zn !== prevZ) { const k = zn || prevZ; if (!crossOK(k, x, z)) bad.push(`${label}: through ${k} wall at (${x.toFixed(1)}, ${z.toFixed(1)})`); prevZ = zn; }
+      if (!zn) for (const k of Object.keys(ZONES)) if (nearCliff(x, z, k) && !crossOK(k, x, z) && !(Math.abs(x - ZONES[k].x) < ZONES[k].w / 2 + 2.5 && false)) {
+        // in the cliff skirt outside a wall: allowed only on the ramp in front of the gate
+        const [side, at] = gateSide[k], alongX = side.endsWith("z"); if (Math.abs((alongX ? x : z) - at) > 1.0) bad.push(`${label}: clips ${k} cliff at (${x.toFixed(1)}, ${z.toFixed(1)})`); }
+      if (Math.abs(x - RIVER_X) < 3.25 && Math.abs(z + 2) > 1.25) bad.push(`${label}: in the river at (${x.toFixed(1)}, ${z.toFixed(1)})`);
+    } }
+  return [...new Set(bad)].slice(0, 3);
+}
+const out = { routes: 0, violations: [] };
+const inside = (k) => new THREE.Vector3(ZONES[k].x, 0, ZONES[k].z);
+const targets = { ...Object.fromEntries(Object.keys(ZONES).map((k) => [k, inside(k)])), claude: world.fields.claude, local: world.fields.local, westRoad: new THREE.Vector3(-22, 0, 3) };
+for (const [a, pa] of Object.entries(targets)) for (const [b, pb] of Object.entries(targets)) { if (a === b) continue;
+  const path = [pa.clone(), ...world.route(pa, pb)]; out.routes++; out.violations.push(...check(`${a}->${b}`, path)); }
+// drive real harvesters (one per base) for 10 minutes and check their actual tracks
+const nodes = new Map(Object.keys(ZONES).map((k) => [k, { zone: k, fill: { material: new THREE.MeshStandardMaterial() } }]));
+const projects = Object.keys(ZONES).map((k, i) => ({ name: k, state: "active", agents: 2, harness: i % 2 ? "opencode" : "claude", owner: "personal" }));
+const h = createHarvesters(scene, world, { team: () => 0x2fb8a8, puff: () => {} }); h.sync(projects, nodes);
+const tracks = Object.fromEntries(Object.keys(ZONES).map((k) => [k, []]));
+for (let i = 0, t = 0; i < 12000; i++) { t += 0.05; h.update(t, 0.05); if (i % 4 === 0) for (const [n, x] of h._fleet()) tracks[n].push(x.m.g.position.clone()); }
+for (const [n, tr] of Object.entries(tracks)) out.violations.push(...check(`harvester ${n}`, tr));
+out.selfTest = { straightCoreToEdge: check("selftest", [inside("core"), inside("edge")]).length, viaRoute: check("selftest2", [inside("core"), ...world.route(inside("core"), inside("edge"))]).length };
+out.harvesterLegs = [...h._fleet()].map(([n, x]) => `${n}:${x.leg}`);
+document.title = "ready"; document.body.textContent = JSON.stringify(out);
+</script>

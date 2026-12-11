@@ -1,0 +1,35 @@
+<!doctype html><meta charset="utf-8"><title>Harvest sim</title>
+<script type="importmap">{"imports":{"three":"./vendor/three.module.min.js"}}</script>
+<script type="module">
+// steps the harvester state machine with a stand-in world (flat ground, both token fields, crystals) and reports
+// what each harvester did: legs visited, time per round, load carried, unloads, crystal shrink + regrow
+import * as THREE from "./vendor/three.module.min.js";
+import { createHarvesters } from "./js/harvest.js";
+const scene = new THREE.Scene();
+const fields = { claude: new THREE.Vector3(-32, 0, 21.5), local: new THREE.Vector3(-26, 0, 26) };
+const crystals = [];
+for (let i = 0; i < 26; i++) { const f = i < 18 ? "claude" : "local", c = new THREE.Mesh(new THREE.OctahedronGeometry(0.4)); c.userData.field = f;
+  c.position.copy(fields[f]).add(new THREE.Vector3(Math.cos(i) * 2, 0.3, Math.sin(i) * 2)); c.scale.set(1, 2.5, 1); crystals.push(c); scene.add(c); }
+const gates = { core: new THREE.Vector3(-15.5, 0, -4.4), yard: new THREE.Vector3(-6, 0, 7.4), edge: new THREE.Vector3(14, 0, -7.4) };
+const world = { fields, crystals, gates, heightAt: () => 0, route: (a, b) => [a.clone().lerp(b, 0.5), b.clone()] };
+const fill = (n) => ({ material: new THREE.MeshStandardMaterial() });
+const nodes = new Map([["gt8", { zone: "core", fill: fill() }], ["dash", { zone: "core", fill: fill() }], ["sdk", { zone: "yard", fill: fill() }], ["brisket", { zone: "edge", fill: fill() }]]);
+const projects = [
+  { name: "gt8", state: "active", agents: 6, harness: "claude", owner: "personal" },
+  { name: "dash", state: "active", agents: 2, harness: "claude", owner: "personal" },
+  { name: "sdk", state: "active", agents: 4, harness: "opencode", owner: "nutanix" },
+  { name: "brisket", state: "warm", agents: 0, harness: "claude", owner: "personal" },
+];
+const h = createHarvesters(scene, world, { team: () => 0x2fb8a8, puff: () => {} });
+h.sync(projects, nodes);
+const log = { count: h.count, events: [] }, seen = {};
+const dt = 0.05; let t = 0, minCrystal = 99;
+for (let step = 0; step < 12000; step++) {   // 600 s of game time
+  t += dt; h.update(t, dt);
+  for (const [name, x] of h._fleet()) { const k = name + ":" + x.leg; if (seen[name] !== x.leg) { log.events.push(`${t.toFixed(0)}s ${name} -> ${x.leg} at (${x.m.g.position.x.toFixed(1)}, ${x.m.g.position.z.toFixed(1)}) load ${x.m.load.scale.y.toFixed(2)}`); seen[name] = x.leg; } }
+  for (const c of crystals) if (c.userData.level != null) minCrystal = Math.min(minCrystal, c.userData.level);
+}
+log.minCrystalLevel = minCrystal.toFixed(2);
+log.levelsAtEnd = crystals.filter((c) => c.userData.level != null).map((c) => c.userData.level.toFixed(2)).slice(0, 6);
+document.title = "ready"; document.body.textContent = JSON.stringify(log);
+</script>

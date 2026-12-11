@@ -1,0 +1,6 @@
+[Unit]
+Description=ShipOps tick
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/shipops controller tick --yes

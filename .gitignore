@@ -1,0 +1,15 @@
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+shipops.yaml
+.env*
+*.pem
+*.key
+*_ed25519*
+*.db
+/~/
+*.egg-info/
+.claude/
+NOTES.local.md
+.pytest-tmp/

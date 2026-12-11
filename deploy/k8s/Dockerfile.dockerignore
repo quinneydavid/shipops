@@ -1,0 +1,10 @@
+# Build context is the repo root; the image needs the package, its metadata and the gate files.
+*
+!pyproject.toml
+!README.md
+!LICENSE
+!shipops/
+!deploy/k8s/sshd_config
+!deploy/k8s/gate-sshd
+**/__pycache__
+**/*.pyc

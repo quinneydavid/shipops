@@ -1,0 +1,9 @@
+[extend]
+useDefault = true
+
+# tests/test_authkeys.py checks that a private key header is refused: the header text is a test input, not a key
+[[allowlists]]
+description = "private key header used as refused test input"
+paths = ['''^tests/test_authkeys\.py$''']
+regexTarget = "line"
+regexes = ['''"-----BEGIN OPENSSH PRIVATE KEY-----"''']

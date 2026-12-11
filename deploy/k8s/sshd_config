@@ -1,0 +1,29 @@
+# The ShipOps gate inside the container: sshd as the unprivileged shipops user (it can only log that user in), keys
+# only, every key with a forced command (`shipops gate <project>` for project VMs, `shipops gate-cli <label>` for
+# operators) written by ShipOps into ~/.ssh/authorized_keys2. No shell, no TTY, no forwarding of any kind.
+Port 2222
+HostKey /data/.sshd/ssh_host_ed25519_key
+PidFile none
+AuthorizedKeysFile /data/.ssh/authorized_keys2
+AuthenticationMethods publickey
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+UsePAM no
+PermitRootLogin no
+AllowUsers shipops
+AllowTcpForwarding no
+AllowAgentForwarding no
+AllowStreamLocalForwarding no
+X11Forwarding no
+PermitTunnel no
+PermitTTY no
+PermitUserEnvironment no
+DisableForwarding yes
+# the volume may be group-writable (fsGroup); the container has one user, so the owner checks add nothing here
+StrictModes no
+MaxAuthTries 3
+MaxStartups 20:50:60
+LoginGraceTime 20
+ClientAliveInterval 30
+ClientAliveCountMax 4
+LogLevel INFO

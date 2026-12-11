@@ -1,0 +1,9 @@
+# ShipOps TV is the least important thing on the GPU node: below every default pod, never preempts anyone.
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: shipops-tv-lowest
+value: -100
+preemptionPolicy: Never
+globalDefault: false
+description: "ShipOps TV renderer: lowest priority, yields to every other workload"
