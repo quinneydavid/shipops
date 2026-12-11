@@ -10,6 +10,8 @@ Providers here (settings decide which apply):
   vm.network      this-vm runtime on the serve network (hypervisor.clusters.<c>.serve_subnet_ext_id); VM off briefly
   storage.nic     NFS storage -> a storage NIC with an address from hypervisor.storage_static, configured by MAC
   storage.share   the NAS share + NFS rule (needs.storage.provider: synology with credentials) - else manual
+  vm.kvm          needs.runtime.kvm: hardware virtualization (AHV CPU feature) on the project VM; VM off briefly,
+                  then /dev/kvm and the dev user's kvm group are checked on the guest
   backup.vm       the standard VM backup policy or the opt-out (backup.provider) - else manual
   route           LAN route (needs.route.provider) - else manual
   gpu             a GPU slot: Kubernetes = priority class + runtime class recorded for the agent's manifests (facts);
@@ -18,6 +20,9 @@ Providers here (settings decide which apply):
                   request for the operator to put it in the lab model store
   connections     in-cluster = shipops-connections.yaml (additive Cilium policies) in a GitOps PR ShipOps opens;
                   LAN / CIDR / host:port = a firewall request for the operator
+  provides        needs.provides: this project offers a service; its keys file is kept on its VM (provides.py)
+  service         needs.integrations naming a provided service: a key of the project's own, the provider's keys file,
+                  the network path (same /24 = direct, else a firewall request)
   integration     a request for the operator (needs.integrations.<service>: who handles it, what it needs)
   request         needs.requests: a "Needs you" item for the owner
 
@@ -87,6 +92,25 @@ def _cycle_nics(client, vid: str, change: Callable[[dict], None], timeout: int =
             return vm
         time.sleep(5)
     return client.get_vm(vid)[0]
+
+
+KVM_GROUP = "sudo groupadd -f kvm && sudo usermod -aG kvm \"$(id -un)\" && echo ok"
+KVM_CHECK = "test -c /dev/kvm && id -nG \"$(id -un)\" | tr ' ' '\\n' | grep -qx kvm && echo kvm-ok"
+
+
+def enable_kvm(client, vid: str, host: str, ssh: Callable, timeout: int = 300) -> None:
+    """Turn on hardware virtualization: the dev user joins group kvm first (so the session after the boot has it), then
+    the VM is shut down, the CPU feature set and the VM started; afterwards /dev/kvm must exist and the group apply."""
+    ssh(host, KVM_GROUP, check=False, timeout=60)
+    _cycle_nics(client, vid, lambda vm: client.enable_kvm(vid), timeout=timeout)
+    out = ""
+    for _ in range(40):
+        out = ssh(host, KVM_CHECK, check=False, timeout=30) or ""
+        if "kvm-ok" in out:
+            return
+        time.sleep(5)
+    raise ValueError("hardware virtualization is set, but the guest has no /dev/kvm or the dev user is not in group kvm "
+                     "(check: ls -l /dev/kvm; id; lsmod | grep kvm)")
 
 
 def move_to_serve(client, vid: str, serve_subnet: str) -> str | None:
@@ -164,6 +188,21 @@ def plan_steps(settings, reg, project: dict, wanted: list[needsmod.Item], client
                 reg.audit("apply", "vm.network", name, ip=ip)
             steps.append(Step("vm.network", "move to the serve network (servers); the VM is off for a moment", "downtime", _move,
                               note="same MAC kept, so the guest config still matches; new address from the serve pool"))
+
+    if any(i.kind == "kvm" for i in wanted):
+        vm = client.get_vm(vid)[0] if client and vid else {}
+        if not (client and vid):
+            steps.append(Step("vm.kvm", "hardware virtualization (KVM)", "manual",
+                              note="this project has no VM ShipOps manages (hypervisor not set up or no vm_ext_id)"))
+        elif nutanix.has_kvm(vm):
+            steps.append(Step("vm.kvm", "hardware virtualization on (/dev/kvm)", "done"))
+        else:
+            def _kvm():
+                enable_kvm(client, vid, name, ssh)
+                reg.update(name, extra={"kvm": True})
+                reg.audit("apply", "vm.kvm", name)
+            steps.append(Step("vm.kvm", "turn on hardware virtualization (KVM) for emulators; the VM is off for a moment",
+                              "downtime", _kvm, note="AHV sets the CPU feature only with the VM off; /dev/kvm is checked after the boot"))
 
     for st in (i for i in wanted if i.kind == "storage" and i.get("tier") == "nfs"):
         sub = cluster.get("storage_subnet_ext_id")
@@ -348,8 +387,26 @@ def extended_steps(settings, reg, project: dict, wanted: list[needsmod.Item], gh
                                        key=f"needs:conn:{c['direction']}:{c['target']}:{c.get('port')}"))
         if inside:
             steps.append(connections_step(settings, reg, project, inside, gh_factory))
+    from . import provides as pv, session as _session
+    ssh = _session.ssh
+    for o in (i for i in wanted if i.kind == "provides"):
+        rec = {k: o.get(k) for k in ("port", "keys_file", "description")}
+        if (x.get("provides") or {}).get(o.key) == rec:
+            steps.append(Step("provides", f"provides {o.key} on :{rec['port']}", "done"))
+        else:
+            def _offer(svc=o.key, rec=rec):
+                reg.update(name, extra={"provides": {**((reg.get(name) or {}).get("extra") or {}).get("provides", {}), svc: rec}})
+                pv.write_keys_file(ssh, name, rec["keys_file"], pv.keys_lines(reg, svc))
+                reg.audit("apply", "provides", name, service=svc, port=rec["port"])
+            steps.append(Step("provides", f"offer {o.key} on :{rec['port']} to other projects (keys file {rec['keys_file']})",
+                              "auto", _offer))
+    offered = pv.providers(reg)
     for it in (i for i in wanted if i.kind == "integration"):
         svc = (settings.get("needs.integrations") or {}).get(it.get("service")) or {}
+        prov = offered.get(it.get("service"))
+        if not svc and prov and prov["project"] != name:
+            steps += service_steps(settings, reg, project, {**prov, "service": it.get("service")}, why)
+            continue
         from . import integrations
         if svc.get("provider") in integrations.PROVIDERS:          # ShipOps makes it itself (find-or-create, re-runnable)
             def _make(svc=svc, it=it):
@@ -367,6 +424,29 @@ def extended_steps(settings, reg, project: dict, wanted: list[needsmod.Item], gh
                                    for_whom=svc.get("for", "operator"), key=f"needs:integration:{it.key}"))
     for r in (i for i in wanted if i.kind == "request"):
         steps.append(_request_step(reg, name, "request", r.get("text"), "other", why, for_whom="owner", key=f"needs:request:{r.key}"))
+    return steps
+
+
+def service_steps(settings, reg, project: dict, prov: dict, why: str, ssh: Callable | None = None) -> list[Step]:
+    """Using a service another project provides: its own key (delivered, hash to the provider), the network path."""
+    from . import provides as pv, secretstore, session
+    ssh = ssh or session.ssh
+    name, x, svc = project["name"], project.get("extra") or {}, prov["service"]
+    steps: list[Step] = []
+    have = (x.get("services") or {}).get(svc)
+    url = pv.address(settings, prov)
+    if have and have.get("url") == url and have.get("provider") == prov["project"]:
+        steps.append(Step("service", f"{svc} from {prov['project']}: {url}, key in {have['env_file']}", "done"))
+    else:
+        steps.append(Step("service", f"use {svc} from {prov['project']} ({url or 'no address yet'}): a key of its own in "
+                          f"~/.config/shipops/{svc}.env, its hash in {prov['project']}'s keys file", "auto",
+                          lambda: pv.give(settings, reg, reg.get(name), prov, ssh, secretstore.put)))
+    if pv.same_subnet(project.get("ip"), prov.get("ip")):
+        steps.append(Step("service.network", f"{name} -> {prov['project']}:{prov['port']} (same network)", "done"))
+    else:
+        steps.append(_request_step(reg, name, "service.network", f"firewall: {name} -> {prov['project']}:{prov['port']} ({svc})",
+                                   "network", why, change=f"allow {project.get('ip') or name} -> {prov.get('ip') or prov['project']} "
+                                   f"tcp/{prov['port']}", key=f"needs:service:{svc}:{prov['port']}"))
     return steps
 
 

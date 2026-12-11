@@ -132,7 +132,7 @@ def publish(settings, project: dict, gh_factory: Callable[[], ghmod.GitHub], *, 
         if not yes:
             return {"ok": True, "dry_run": True, **plan}
         res = repos.create(settings, name, t["account"], "public", gh_factory=gh_factory, run=run, seed_from=str(work / "s"),
-                           seed_message=f"Public release of {name}")
+                           seed_message=f"Public release of {name} from {src.split('/')[1]}@{sha[:12]}")
         return {**res, **plan}
     except ghmod.GitHubError as exc:
         return {"ok": False, "error": str(exc)[:300]}

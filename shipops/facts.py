@@ -52,6 +52,9 @@ def build(settings, project: dict, sc: Scope | None, now: float | None = None) -
                             "note": "this project's own key: ~/.config/shipops/llm.env (allowed models only)"})
     if reg_base and not any(str(s.get("url", "")).rstrip("/") == reg_base for s in services):
         services.append({"name": "lab container registry (lab build pushes here)", "url": reg_base})
+    for svc, rec in sorted((x.get("services") or {}).items()):
+        services.append({"name": f"{svc} (from {rec.get('provider')})", "url": rec.get("url"),
+                         "note": f"your key: {rec.get('env_file')} ({', '.join(rec.get('env') or [])})"})
     k8s: dict[str, Any] = {}
     if sc and (sc.paths or sc.namespaces):
         cl = (get("facts.clusters") or {}).get(sc.cluster or "", {})

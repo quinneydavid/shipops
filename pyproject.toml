@@ -1,6 +1,6 @@
 [project]
 name = "shipops"
-version = "0.3.17"
+version = "0.3.18"
 description = "One VM per coding project: from idea to deployed app with an AI coding agent"
 license = {text = "Apache-2.0"}
 requires-python = ">=3.11"

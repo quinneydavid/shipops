@@ -9,6 +9,22 @@ stays with the project for its whole life, so later changes go back to the same 
 Status: in active use on one lab. Live VM creation is off until `hypervisor.allow_create: true` is set; every
 command that changes infrastructure also has a dry run.
 
+## Screenshots
+
+Shown with the built-in sample data (`shipops dashboard --demo`).
+
+**Home**: what needs you, which agents are working, and the release pipeline.
+
+![The ShipOps home page, with the items that need the owner and the projects that are working now](docs/screenshots/dashboard.png)
+
+**War Room**: every project as a base on a live 3D map. It can also run as a laptop screensaver.
+
+![The War Room: projects shown as bases on a 3D map, with live counters and a news ticker](docs/screenshots/war-room.png)
+
+**Builds**: each release from tag to live, with the step it waits on.
+
+![The Builds page, with releases under way and recent results](docs/screenshots/builds.png)
+
 ## Requirements
 
 - A hypervisor with an API ShipOps supports. Nutanix AHV through Prism Central v4 is supported today.

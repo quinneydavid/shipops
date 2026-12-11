@@ -3,7 +3,8 @@
   needs:
     runtime: {target: this-vm, vcpu: 8, memory_gib: 16, disk_gib: 100} # a deploy target from settings (deploy.targets);
                                                                        # this-vm = built and runs on the project VM;
-                                                                       # gpu: true for a GPU slot; backup: false opts out
+                                                                       # gpu: true for a GPU slot; backup: false opts out;
+                                                                       # kvm: true = /dev/kvm on the project VM (emulators)
     storage:
       - {name: content, size_gib: 800, use: content}                   # database | sqlite | files | content | shared | cache
     network:
@@ -19,9 +20,12 @@
     connections:                                                       # who may talk to whom
       - {allow_from: smokehouse, port: 8080}                          # another project, a namespace (ns:media), lan or a CIDR
       - {allow_to: ns:ai, port: 4000}                                  # another project, a namespace, host:port or a CIDR
-    integrations:                                                      # register with an existing lab service
+    integrations:                                                      # register with an existing lab service,
+                                                                       # or use a service another project provides
       - {service: iptv, channel: "ShipOps TV",                         # services from settings needs.integrations;
          stream: "http://<app>.<ns>.svc.cluster.local:8750/tv/stream.m3u8"}  # addresses as the lab service reaches them
+    provides:                                                          # a service this project offers the others:
+      - {service: android-lab, port: 8080, keys_file: /etc/android-lab/keys}   # each user gets its own key (provides.py)
     requests:                                                          # anything else, in words: becomes a "Needs you"
       - "a read-only share of the photo library"                       # item for the owner instead of a dead end
 
@@ -95,6 +99,10 @@ class Item:
             return f"integration: {d['service']}" + (f" ({d['params']})" if d.get("params") else "")
         if self.kind == "request":
             return f"request to the owner: {d['text']}"
+        if self.kind == "provides":
+            return f"provides {d['service']} on :{d['port']} to other projects (keys in {d['keys_file']})"
+        if self.kind == "kvm":
+            return "KVM on the project VM: hardware virtualization for the guest (/dev/kvm, dev user in group kvm)"
         if self.kind == "backup":
             return "backup: this VM, the standard VM policy" if d["on"] else "backup: excluded (backup: false)"
         return f"{self.kind} {self.key}"
@@ -114,7 +122,7 @@ def resolve(raw: dict | None, settings=None) -> list[Item]:
     items: list[Item] = []
     get = (lambda k, d=None: settings.get(k, d)) if settings else (lambda k, d=None: d)
     unknown = set(raw) - {"runtime", "storage", "network", "route", "llm", "links", "gpu", "models", "connections",
-                          "integrations", "requests"}
+                          "integrations", "requests", "provides"}
     if unknown:
         problems.append(f"unknown needs: {', '.join(sorted(unknown))}")
     rt = raw.get("runtime") or {}
@@ -128,6 +136,11 @@ def resolve(raw: dict | None, settings=None) -> list[Item]:
     if kind not in RUNTIMES:
         problems.append(f"runtime kind must be one of {', '.join(RUNTIMES)}")
         kind = "vm"
+    if "kvm" in rt:
+        if not isinstance(rt["kvm"], bool):
+            problems.append("runtime kvm: true or false")
+        elif rt["kvm"]:
+            items.append(_item("kvm", "vm", on=True))      # the project VM itself, whatever the deploy target
     if rt:
         spec = {"kind": kind, **({"target": target} if target else {})}
         for k, lo, hi in (("vcpu", 1, 64), ("memory_gib", 1, 512), ("disk_gib", 10, 4096)):
@@ -323,14 +336,20 @@ def _extended(raw: dict, kind: str, get, problems: list[str]) -> list[Item]:
             problems.append("integrations: each entry needs service: <name>")
             continue
         svc = str(it["service"])
-        if known and svc not in known:
-            problems.append(f"integration '{svc}': one of {', '.join(sorted(known))} (settings needs.integrations)")
+        if known and svc not in known and not re.match(r"^[a-z][a-z0-9-]{1,40}$", svc):
+            problems.append(f"integration '{svc}': one of {', '.join(sorted(known))} (settings needs.integrations) "
+                            "or a service another project provides")
             continue
         params = {k: str(v)[:200] for k, v in it.items() if k != "service" and isinstance(v, (str, int, float, bool))}
         ident = params.get("channel") or params.get("name") or params.get("id")      # the thing registered, not its details
         key = f"{svc}:" + (re.sub(r"[^a-z0-9-]+", "-", ident.lower()).strip("-")[:40] if ident else
                            hashlib.sha256(repr(sorted(params.items())).encode()).hexdigest()[:8])
         items.append(_item("integration", key, service=svc, params="; ".join(f"{k}={v}" for k, v in sorted(params.items()))))
+    from . import provides as providesmod
+    offered, pp = providesmod.validate(raw.get("provides"))
+    problems += pp
+    for o in offered:
+        items.append(_item("provides", o["service"], **o))
     for r in raw.get("requests") or []:
         t = str(r).strip()
         if not 5 <= len(t) <= 500:
