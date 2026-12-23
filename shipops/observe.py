@@ -271,13 +271,13 @@ class Cluster:
             return path
         return self._cfg.get("ca_file")
 
-    def kubectl(self, *args: str, timeout: int = 30) -> str:
+    def kubectl(self, *args: str, timeout: int = 30, stdin: str | None = None) -> str:
         cfg_path = os.path.join(self._dir, f"kubeconfig-{os.getpid()}")
         with open(cfg_path, "w") as f:
             f.write(kubeconfig(self._cfg["server"], self._token_file(), self._ca_file()))
         try:
             r = self.run(["kubectl", "--kubeconfig", cfg_path, "--request-timeout", f"{timeout}s", *args],
-                         capture_output=True, text=True, timeout=timeout + 10)
+                         capture_output=True, text=True, timeout=timeout + 10, **({"input": stdin} if stdin is not None else {}))
         finally:
             try:
                 os.remove(cfg_path)

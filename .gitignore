@@ -12,4 +12,4 @@ shipops.yaml
 *.egg-info/
 .claude/
 NOTES.local.md
-.pytest-tmp/
+.pytest-tmp*/

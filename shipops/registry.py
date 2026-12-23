@@ -25,6 +25,13 @@ CREATE TABLE IF NOT EXISTS projects (
   updated REAL NOT NULL,
   extra TEXT NOT NULL DEFAULT '{}'
 );
+CREATE TABLE IF NOT EXISTS render_runs (
+  id TEXT PRIMARY KEY,
+  project TEXT NOT NULL,
+  spec TEXT NOT NULL,
+  state TEXT NOT NULL,
+  message TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS images (
   name TEXT PRIMARY KEY,
   ext_id TEXT,
@@ -66,6 +73,30 @@ CREATE TABLE IF NOT EXISTS build_jobs (
   started REAL,
   finished REAL
 );
+CREATE TABLE IF NOT EXISTS runner_jobs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  project TEXT NOT NULL,
+  job TEXT NOT NULL,
+  label TEXT NOT NULL,
+  pool TEXT NOT NULL,
+  name TEXT NOT NULL,
+  state TEXT NOT NULL DEFAULT 'queued',
+  vm INTEGER,
+  created REAL NOT NULL,
+  started REAL
+);
+CREATE TABLE IF NOT EXISTS launcher_vms (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  pool TEXT NOT NULL,
+  host TEXT NOT NULL DEFAULT '',
+  name TEXT NOT NULL,
+  state TEXT NOT NULL DEFAULT 'cloning',
+  source TEXT NOT NULL DEFAULT '',
+  job TEXT NOT NULL DEFAULT '',
+  info TEXT NOT NULL DEFAULT '{}',
+  created REAL NOT NULL,
+  updated REAL NOT NULL
+);
 CREATE TABLE IF NOT EXISTS screensaver_keys (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   name TEXT NOT NULL,
@@ -74,6 +105,13 @@ CREATE TABLE IF NOT EXISTS screensaver_keys (
   last_seen REAL,
   revoked REAL
 );
+CREATE TABLE IF NOT EXISTS notes (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  topic TEXT NOT NULL,
+  text TEXT NOT NULL,
+  by TEXT NOT NULL DEFAULT '',
+  ts REAL NOT NULL
+);
 CREATE TABLE IF NOT EXISTS audit (
   ts REAL NOT NULL,
   actor TEXT NOT NULL,
@@ -81,6 +119,12 @@ CREATE TABLE IF NOT EXISTS audit (
   project TEXT,
   detail TEXT
 );
+CREATE INDEX IF NOT EXISTS audit_ci_job ON audit(detail)
+  WHERE actor = 'launcher' AND action IN ('ci-job-started', 'ci-job-finished');
+CREATE INDEX IF NOT EXISTS audit_ci_result ON audit(detail, action)
+  WHERE actor = 'launcher' AND action IN ('job-passed', 'job-failed');
+CREATE INDEX IF NOT EXISTS audit_delivery ON audit(ts)
+  WHERE action IN ('merged', 'released', 'release-deployed', 'release-live');
 """
 
 
@@ -117,6 +161,12 @@ class Registry:
         self.db = sqlite3.connect(self.path)
         self.db.row_factory = sqlite3.Row
         self.db.executescript(SCHEMA)
+        if "handler" not in {c["name"] for c in self.db.execute("PRAGMA table_info(requests)")}:
+            self.db.execute("ALTER TABLE requests ADD COLUMN handler TEXT NOT NULL DEFAULT ''")   # requests.handlers
+            self.db.commit()
+        if "command" not in {c["name"] for c in self.db.execute("PRAGMA table_info(build_jobs)")}:
+            self.db.execute("ALTER TABLE build_jobs ADD COLUMN command TEXT NOT NULL DEFAULT ''")   # shipops run
+            self.db.commit()
 
     def get(self, name: str) -> dict[str, Any] | None:
         row = self.db.execute("SELECT * FROM projects WHERE name = ?", (name,)).fetchone()
@@ -157,14 +207,69 @@ class Registry:
                         (time.time(), actor, action, project, json.dumps(detail)))
         self.db.commit()
 
-    def operator_seen(self) -> tuple[float, str] | None:
+    @staticmethod
+    def _ci_job_detail(job: int, pool: str, unit: int) -> str:
+        return json.dumps({"job": job, "pool": pool, "unit": unit})
+
+    def ci_job_action(self, job: int, pool: str, unit: int) -> str | None:
+        """Read the last transition through the partial index, including pre-upgrade rows."""
+        row = self.db.execute(
+            "SELECT action FROM audit WHERE actor = 'launcher' AND action IN ('ci-job-started', 'ci-job-finished') "
+            "AND detail = ? ORDER BY rowid DESC LIMIT 1", (self._ci_job_detail(job, pool, unit),)).fetchone()
+        return row["action"] if row else None
+
+    def ci_results(self) -> dict[str, dict[str, int]]:
+        """Per launcher pool: how many of its CI jobs were observed to end as passed and as failed."""
+        out: dict[str, dict[str, int]] = {}
+        for row in self.db.execute("SELECT detail, action, COUNT(*) AS n FROM audit WHERE actor = 'launcher' "
+                                   "AND action IN ('job-passed', 'job-failed') GROUP BY detail, action"):
+            out.setdefault(json.loads(row["detail"])["pool"], {})[row["action"][4:]] = row["n"]
+        return out
+
+    def job_counts(self, builder: str) -> dict[str, int]:
+        """How many of a shared builder's jobs are in each state."""
+        return {r["state"]: r["n"] for r in self.db.execute(
+            "SELECT state, COUNT(*) AS n FROM build_jobs WHERE builder = ? GROUP BY state", (builder,))}
+
+    def observe_ci_job(self, job: int, pool: str, unit: int, *, started: bool, completed: bool,
+                       result: str | None = None) -> None:
+        """Record confirmed execution once per GitHub job and managed runner, even across launcher restarts.
+
+        A completion without evidence of execution can only close a previously observed start. Serialize
+        the check and all inserts so concurrent ticks cannot duplicate or split a short job's transitions.
+        `result` ("passed" or "failed") is counted per pool, once, with the completion.
+        """
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            # Another launcher may have recorded the transition since the tick's read.
+            last = self.ci_job_action(job, pool, unit)
+            if last == "ci-job-finished" or (not last and not started):
+                return
+            detail = self._ci_job_detail(job, pool, unit)
+            insert = "INSERT INTO audit VALUES (?, 'launcher', ?, NULL, ?)"
+            if not last:
+                self.db.execute(insert, (time.time(), "ci-job-started", detail))
+            if completed:
+                self.db.execute(insert, (time.time(), "ci-job-finished", detail))
+                if result in ("passed", "failed"):
+                    self.db.execute(insert, (time.time(), "job-" + result, json.dumps({"pool": pool})))
+
+    def operator_seen(self, include_steward: bool = False) -> tuple[float, str] | None:
         """(time, actor) of the operator's last sign of life: a request taken/done/rejected/reopened by someone other
         than ShipOps itself or the owner on the dashboard, or a command through the operator door (gate-cli:<label>)."""
         row = self.db.execute(
             "SELECT ts, actor FROM audit WHERE actor LIKE 'gate-cli:%' OR (action IN "
-            "('request-taken', 'request-note', 'request-done', 'request-rejected', 'request-open') AND actor NOT IN ('gate', 'shipops', 'apply') AND actor NOT LIKE 'dashboard:%') "
-            "ORDER BY ts DESC LIMIT 1").fetchone()
+            "('request-taken', 'request-note', 'request-done', 'request-rejected', 'request-open') AND actor NOT IN ('gate', 'shipops', 'apply') AND actor NOT LIKE 'dashboard:%' AND (? OR actor NOT LIKE 'steward:%')) "
+            "ORDER BY ts DESC LIMIT 1", (1 if include_steward else 0,)).fetchone()
         return (row["ts"], row["actor"]) if row else None
+
+    def actor_seen(self, name: str) -> float | None:
+        """Last sign of life of one request handler: any audited action as `<door>:<name>` (gate-cli:, steward:) or
+        under its bare name (not ShipOps' own actors)."""
+        row = self.db.execute(
+            "SELECT MAX(ts) AS ts FROM audit WHERE actor LIKE ? OR (actor = ? AND actor NOT IN ('shipops', 'gate', 'apply'))",
+            ("%:" + name, name)).fetchone()
+        return row["ts"] if row and row["ts"] is not None else None
 
     def audit_log(self, project: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
         if project:
@@ -179,7 +284,7 @@ class Registry:
                     source: str = "agent", key: str | None = None) -> tuple[int, bool]:
         """Returns (id, created). With a key, an open request with the same project+key is reused (needs re-runs)."""
         if key:
-            row = self.db.execute("SELECT id FROM requests WHERE project = ? AND key = ? AND state IN ('open', 'taken')",
+            row = self.db.execute("SELECT id FROM requests WHERE project = ? AND key = ? AND state IN ('open', 'taken', 'waiting-owner')",
                                   (project, key)).fetchone()
             if row:
                 return int(row["id"]), False
@@ -205,20 +310,125 @@ class Registry:
         r = self.db.execute("SELECT * FROM requests WHERE id = ?", (rid,)).fetchone()
         return dict(r) if r else None
 
+    def request_why(self, rid: int, why: str) -> None:
+        self.db.execute("UPDATE requests SET why = ?, updated = ? WHERE id = ?", (why, time.time(), rid))
+        self.db.commit()
+
     def request_set(self, rid: int, state: str, note: str = "", by: str = "") -> None:
         self.db.execute("UPDATE requests SET state = ?, note = ?, by = ?, updated = ? WHERE id = ?",
                         (state, note, by, time.time(), rid))
         self.db.commit()
 
+    def request_handler(self, rid: int, handler: str) -> None:
+        """Give an open request to another handler; its turn starts now."""
+        self.db.execute("UPDATE requests SET handler = ?, updated = ? WHERE id = ?", (handler, time.time(), rid))
+        self.db.commit()
+
+    # --- operator notes (notes.py) ------------------------------------------------------------------------------------
+    def note_add(self, topic: str, text: str, by: str = "") -> int:
+        cur = self.db.execute("INSERT INTO notes (topic, text, by, ts) VALUES (?,?,?,?)", (topic, text, by, time.time()))
+        self.db.commit()
+        return int(cur.lastrowid)
+
+    def notes(self, topic: str | None = None) -> list[dict[str, Any]]:
+        q, args = ("SELECT * FROM notes WHERE topic = ? ORDER BY topic, id", (topic,)) if topic else \
+            ("SELECT * FROM notes ORDER BY topic, id", ())
+        return [dict(r) for r in self.db.execute(q, args).fetchall()]
+
+    def note_rm(self, nid: int) -> dict[str, Any] | None:
+        r = self.db.execute("SELECT * FROM notes WHERE id = ?", (nid,)).fetchone()
+        if r:
+            self.db.execute("DELETE FROM notes WHERE id = ?", (nid,))
+            self.db.commit()
+        return dict(r) if r else None
+
     # --- build jobs: builds queued on a shared builder (buildq.py) ----------------------------------------------
-    def job_add(self, project: str, target: str, builder: str, refname: str, sha: str, mode: str) -> int:
-        """Returns the job id. The same job (project, target, commit, mode) already queued is reused."""
+    def runner_job_add(self, project: str, job: str, label: str, pool: str, name: str) -> int:
+        cur = self.db.execute("INSERT INTO runner_jobs (project, job, label, pool, name, created) VALUES (?,?,?,?,?,?)",
+                              (project, job, label, pool, name, time.time()))
+        self.db.commit()
+        return int(cur.lastrowid)
+
+    def runner_job(self, project: str, job: str) -> dict[str, Any] | None:
+        r = self.db.execute("SELECT * FROM runner_jobs WHERE project = ? AND job = ? ORDER BY id DESC LIMIT 1",
+                            (project, job)).fetchone()
+        return dict(r) if r else None
+
+    def runner_jobs(self, states: tuple[str, ...] | None = None, limit: int = 200) -> list[dict[str, Any]]:
+        q, args = "SELECT * FROM runner_jobs", []
+        if states:
+            q += f" WHERE state IN ({','.join('?' * len(states))})"
+            args = list(states)
+        return [dict(r) for r in self.db.execute(q + " ORDER BY id ASC LIMIT ?", [*args, limit]).fetchall()]
+
+    def runner_queue(self) -> list[dict[str, Any]]:
+        """Oldest 200 requests and counts from one snapshot, including pools outside that window."""
+        return [dict(row) for row in self.db.execute("""
+            WITH visible AS (SELECT pool, id FROM runner_jobs WHERE state='queued' ORDER BY id LIMIT 200),
+                 totals AS (SELECT pool, COUNT(*) AS total FROM runner_jobs WHERE state='queued' GROUP BY pool)
+            SELECT totals.pool, visible.id, totals.total
+            FROM totals LEFT JOIN visible ON totals.pool = visible.pool ORDER BY visible.id
+        """)]
+
+    def runner_job_set(self, rid: int, **kw: Any) -> None:
+        cols = {k: v for k, v in kw.items() if k in ("state", "vm", "started")}
+        if cols:
+            self.db.execute(f"UPDATE runner_jobs SET {', '.join(f'{k} = ?' for k in cols)} WHERE id = ?", [*cols.values(), rid])
+            self.db.commit()
+
+    def runner_job_cancel(self, project: str, job: str) -> int | None:
+        """A waiting request whose job was cancelled. One that has a runner already ends by itself."""
+        row = self.db.execute("UPDATE runner_jobs SET state='cancelled' WHERE project = ? AND job = ? AND state='queued' "
+                              "RETURNING id", (project, job)).fetchone()
+        self.db.commit()
+        return row["id"] if row else None
+
+    def runner_cancelled(self, limit: int = 60) -> list[dict[str, Any]]:
+        """The last cancelled requests (pool, id): tells a cancelled one from a started one when it leaves the queue."""
+        return [dict(r) for r in self.db.execute("SELECT pool, id FROM runner_jobs WHERE state='cancelled' "
+                                                 "ORDER BY id DESC LIMIT ?", (limit,))]
+
+    def vm_add(self, pool: str, name: str, host: str = "", state: str = "cloning") -> int:
+        now = time.time()
+        cur = self.db.execute("INSERT INTO launcher_vms (pool, host, name, state, created, updated) VALUES (?, ?, ?, ?, ?, ?)",
+                              (pool, host, name, state, now, now))
+        self.db.commit()
+        return cur.lastrowid
+
+    def vm_set(self, vid: int, **kw: Any) -> None:
+        cols = {k: (json.dumps(v) if k == "info" else v) for k, v in kw.items() if k in ("host", "name", "state", "source", "job", "info")}
+        if not cols:
+            return
+        sets = ", ".join(f"{k} = ?" for k in cols) + ", updated = ?"
+        self.db.execute(f"UPDATE launcher_vms SET {sets} WHERE id = ?", (*cols.values(), time.time(), vid))
+        self.db.commit()
+
+    def vms(self, pool: str | None = None, states: tuple[str, ...] | None = None, limit: int = 200) -> list[dict[str, Any]]:
+        q, args = "SELECT * FROM launcher_vms WHERE 1=1", []
+        if pool:
+            q += " AND pool = ?"
+            args.append(pool)
+        if states:
+            q += f" AND state IN ({','.join('?' * len(states))})"
+            args += list(states)
+        rows = self.db.execute(q + " ORDER BY id DESC LIMIT ?", (*args, limit)).fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            d["info"] = json.loads(d.get("info") or "{}")
+            out.append(d)
+        return out
+
+    def job_add(self, project: str, target: str, builder: str, refname: str, sha: str, mode: str,
+                command: str = "") -> int:
+        """Returns the job id. The same job (project, target, commit, mode, command) already queued is reused."""
         row = self.db.execute("SELECT id FROM build_jobs WHERE project = ? AND target = ? AND sha = ? AND mode = ? "
-                              "AND state = 'queued'", (project, target, sha, mode)).fetchone()
+                              "AND command = ? AND state = 'queued'", (project, target, sha, mode, command)).fetchone()
         if row:
             return row["id"]
-        cur = self.db.execute("INSERT INTO build_jobs (project, target, builder, refname, sha, mode, created) "
-                              "VALUES (?, ?, ?, ?, ?, ?, ?)", (project, target, builder, refname, sha, mode, time.time()))
+        cur = self.db.execute("INSERT INTO build_jobs (project, target, builder, refname, sha, mode, command, created) "
+                              "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                              (project, target, builder, refname, sha, mode, command, time.time()))
         self.db.commit()
         return cur.lastrowid
 
@@ -239,6 +449,13 @@ class Registry:
     def job_get(self, jid: int) -> dict[str, Any] | None:
         r = self.db.execute("SELECT * FROM build_jobs WHERE id = ?", (jid,)).fetchone()
         return {**dict(r), "result": json.loads(r["result"] or "{}")} if r else None
+
+    def job_cancel(self, jid: int) -> bool:
+        """Cancel a waiting build. False when it is not waiting (any more)."""
+        done = self.db.execute("UPDATE build_jobs SET state = 'cancelled', finished = ? WHERE id = ? AND state = 'queued'",
+                               (time.time(), jid)).rowcount
+        self.db.commit()
+        return bool(done)
 
     def job_set(self, jid: int, **fields: Any) -> None:
         if "result" in fields:

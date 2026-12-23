@@ -7,3 +7,17 @@ description = "private key header used as refused test input"
 paths = ['''^tests/test_authkeys\.py$''']
 regexTarget = "line"
 regexes = ['''"-----BEGIN OPENSSH PRIVATE KEY-----"''']
+
+# the War Room check scripts route between the map's gates: world.gates.lab is a JS property, not a hostname
+[[allowlists]]
+description = "War Room map gate property, not a hostname"
+paths = ['''^tools/check_[a-z_]+\.mjs$''']
+regexTarget = "line"
+regexes = ['''world\.gates\.lab\b''']
+
+# tests/test_publish.py checks that the scan finds private names and addresses: they are test inputs
+[[allowlists]]
+description = "made-up private names and addresses the scan must find"
+paths = ['''^tests/test_publish\.py$''']
+regexTarget = "line"
+regexes = ['''(network|db|nas)\.lan\b''', '''\b10\.0\.0\.[0-9]\b''', '''\b10\.1\.1\.1\b''', '''\b192\.168\.8\.1\b''']

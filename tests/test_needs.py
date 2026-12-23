@@ -3,14 +3,14 @@ import pytest
 
 from shipops import needs
 
-SURVIVAL = {"runtime": {"kind": "vm", "vcpu": 8, "memory_gib": 16, "disk_gib": 100},
+GARDEN = {"runtime": {"kind": "vm", "vcpu": 8, "memory_gib": 16, "disk_gib": 100},
             "storage": [{"name": "content", "size_gib": 800, "use": "content"}, {"name": "db", "size_gib": 20, "use": "database"}],
             "network": [{"from": "lan", "port": 8080}],
             "route": {"name": "nomad", "port": 8080, "lan_only": True}, "llm": {"models": "local"}}
 
 
-def test_resolve_survival_policy_and_implied_flows():
-    items = {(i.kind, i.key): i for i in needs.resolve(SURVIVAL)}
+def test_resolve_garden_policy_and_implied_flows():
+    items = {(i.kind, i.key): i for i in needs.resolve(GARDEN)}
     c, db = items[("storage", "content")], items[("storage", "db")]
     assert (c.get("tier"), c.get("speed"), c.get("backup")) == ("nfs", "bulk", "none")
     assert (db.get("tier"), db.get("speed"), db.get("backup")) == ("local-disk", "fast", "standard")   # VM: DB on its own disk
@@ -43,16 +43,16 @@ def test_refusals(raw, msg):
 
 
 def test_diff_grow_add_remove_and_refuse_shrink():
-    old = needs.resolve(SURVIVAL)
-    grown = dict(SURVIVAL, storage=[{"name": "content", "size_gib": 1050, "use": "content"}], route=None)
+    old = needs.resolve(GARDEN)
+    grown = dict(GARDEN, storage=[{"name": "content", "size_gib": 1050, "use": "content"}], route=None)
     plan = needs.diff(old, needs.resolve(grown))
     lines = "\n".join(plan.lines())
     assert "~ storage content: 1050 GiB" in lines and "(was: 800 GiB" in lines
     assert "- storage db" in lines and "storage only on retire" in lines and "- route: nomad" in lines
     assert not needs.shrink_problems(plan)
-    shrunk = needs.diff(old, needs.resolve(dict(SURVIVAL, storage=[{"name": "content", "size_gib": 100, "use": "content"}])))
+    shrunk = needs.diff(old, needs.resolve(dict(GARDEN, storage=[{"name": "content", "size_gib": 100, "use": "content"}])))
     assert any("would shrink" in p for p in needs.shrink_problems(shrunk))
-    assert needs.diff(old, needs.resolve(SURVIVAL)).empty()
+    assert needs.diff(old, needs.resolve(GARDEN)).empty()
 
 
 def test_route_list_and_internet_egress():

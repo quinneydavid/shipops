@@ -45,7 +45,7 @@ def test_nightly_recent_commit_counts_as_activity():
 
 
 def test_nightly_powers_off_cold_vm():
-    assert c.decide_nightly(vm(idle_h=15 * 24, vcpu=1, mem=2), NOW, POL) == ["power-off"]
+    assert c.decide_nightly(vm(idle_h=15 * 24, vcpu=1, mem=2, probe=c.Probe()), NOW, POL) == ["power-off"]
 
 
 def test_nightly_reboots_warm_vm_with_pending_reboot():
@@ -113,9 +113,9 @@ def test_token_script_counts_each_message_once(tmp_path):
 
 def test_serving_vm_is_never_stopped_or_shrunk():
     from shipops import controller as c
-    vm = c.VmState("survival", "ON", 8, 16, 8, 16, last_activity=0.0, serving=True)
+    vm = c.VmState("garden", "ON", 8, 16, 8, 16, last_activity=0.0, serving=True)
     assert c.decide_nightly(vm, 365 * 86400, c.Policy()) == []          # a year idle: still left running
-    vm.serving = False
+    vm.serving, vm.probe = False, c.Probe()
     assert c.decide_nightly(vm, 365 * 86400, c.Policy()) == ["power-off"]  # a plain build VM would be stopped
 
 

@@ -36,7 +36,7 @@ for (const [a, pa] of Object.entries(targets)) for (const [b, pb] of Object.entr
 // drive real harvesters (one per base) for 10 minutes and check their actual tracks
 const nodes = new Map(Object.keys(ZONES).map((k) => [k, { zone: k, fill: { material: new THREE.MeshStandardMaterial() } }]));
 const projects = Object.keys(ZONES).map((k, i) => ({ name: k, state: "active", agents: 2, harness: i % 2 ? "opencode" : "claude", owner: "personal" }));
-const h = createHarvesters(scene, world, { team: () => 0x2fb8a8, puff: () => {} }); h.sync(projects, nodes);
+const h = createHarvesters(scene, world, { team: () => 0x2fb8a8, puff: () => {} }); h.sync(projects, nodes, projects.map((p) => ({ project: p.name, type: "harvest", amount: 1 })));
 const tracks = Object.fromEntries(Object.keys(ZONES).map((k) => [k, []]));
 for (let i = 0, t = 0; i < 12000; i++) { t += 0.05; h.update(t, 0.05); if (i % 4 === 0) for (const [n, x] of h._fleet()) tracks[n].push(x.m.g.position.clone()); }
 for (const [n, tr] of Object.entries(tracks)) out.violations.push(...check(`harvester ${n}`, tr));

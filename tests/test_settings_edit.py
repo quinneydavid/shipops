@@ -135,9 +135,7 @@ def test_section_llm_and_cross_checks():
 def test_section_publish_tv_sizes():
     with pytest.raises(settings_edit.EditError, match="not a valid pattern"):
         settings_edit.section("publish", {"publish.forbidden": ["(unclosed"]}, RAW)
-    assert settings_edit.section("tv", {"tv.discreet_owners": ["work"]}, RAW)["tv"]["discreet_owners"] == ["work"]
-    with pytest.raises(settings_edit.EditError, match="only home, work"):
-        settings_edit.section("tv", {"tv.discreet_owners": ["nobody"]}, RAW)
+    assert settings_edit.section("tv", {"tv.quota_low": 20}, RAW)["tv"]["quota_low"] == 20
     f = settings_edit.section("sizes", {"hypervisor.sizes": {"s": {"vcpu": "2", "memory_gib": "4", "disk_gib": "40"}}}, RAW)
     assert f["hypervisor"]["sizes"]["s"] == {"vcpu": 2, "memory_gib": 4, "disk_gib": 40}
     with pytest.raises(settings_edit.EditError, match="1-64 vCPU"):

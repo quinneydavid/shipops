@@ -101,6 +101,45 @@ def check_vault_approle(settings: config.Settings) -> Result:
     return Result("vault approle", True, "AppRole login works (values not shown)")
 
 
+def vault_policy_rule(prefixes: list[str]) -> str:
+    """Pure: the Vault policy lines ShipOps' AppRole needs to read the needs.secrets paths (KV v2: data/ after the mount)."""
+    out = []
+    for p in prefixes:
+        mount, _, sub = str(p).rstrip("/").partition("/")
+        sub = sub.replace("{project}", "*") if "{project}" in sub else (sub + "/*" if sub else "*")
+        rule = f'path "{mount}/data/{sub}" {{ capabilities = ["read"] }}'
+        if rule not in out:
+            out.append(rule)
+    return "\n".join(out)
+
+
+def check_vault_secrets(settings: config.Settings, reg: registry.Registry, call=None) -> Result:
+    """needs.secrets.allowed: can ShipOps' AppRole read there? 404 (nothing at that path) counts as allowed, 403 not."""
+    prefixes = list(settings.get("needs.secrets.allowed") or [])
+    names = [p["name"] for p in reg.all()] or ["shipops"]
+    if call is None:
+        from .vault import KV, VaultError
+        kv = KV.approle(settings.get("vault.addr"), settings.secret(settings.get("vault.shipops_role_id")),
+                        settings.secret(settings.get("vault.shipops_secret_id")))
+
+        def call(path):
+            try:
+                kv._call("GET", path)
+                return 200
+            except VaultError as exc:
+                return 403 if "403" in str(exc) else 500
+    denied = []
+    for p in prefixes:
+        path = str(p).rstrip("/").replace("{project}", names[0])
+        mount, _, sub = path.partition("/")
+        if call(f"/v1/{mount}/data/{sub}") == 403:
+            denied.append(p)
+    if denied:
+        return Result("vault secrets", False, f"ShipOps' AppRole cannot read {', '.join(denied)} (needs.secrets copies fail with 403)",
+                      "add to the AppRole's Vault policy: " + vault_policy_rule(denied).replace("\n", "  "))
+    return Result("vault secrets", True, f"AppRole can read {', '.join(prefixes)}")
+
+
 def check_github_app(settings: config.Settings) -> Result:
     for k in ("git.app_id", "git.app_private_key", "git.org"):
         if not settings.get(k):
@@ -183,6 +222,8 @@ def run_all(settings: config.Settings, reg: registry.Registry, prism_factory, li
         ("github accounts", lambda: check_github_accounts(settings)),
         ("vault approle", lambda: check_vault_approle(settings)),
     ]
+    if settings.get("needs.secrets.allowed") and settings.get("vault.shipops_role_id") and live:
+        checks.append(("vault secrets", lambda: check_vault_secrets(settings, reg)))
     if settings.get("llm.team_id"):
         checks.append(("litellm keys", lambda: check_llm(settings)))
     if settings.get("opencode_host.ssh"):

@@ -28,19 +28,19 @@ def said(text, ago=60):
 
 def test_steward_setting():
     assert steward.is_steward(SET, "shipops")
-    assert not steward.is_steward(SET, "survival")
+    assert not steward.is_steward(SET, "garden")
     assert steward.is_steward(S({"gate": {"steward": "shipops"}}), "shipops")
     assert not steward.is_steward(S({}), "shipops")
 
 
-@pytest.mark.parametrize("args", [["list"], ["show", "portsandprotocols"], ["change", "survival", "fix the build"],
-                                  ["repair", "--yes"], ["apply", "survival"], ["dns"], ["request-done", "12"]])
+@pytest.mark.parametrize("args", [["list"], ["show", "quizdeck"], ["change", "garden", "fix the build"],
+                                  ["repair", "--yes"], ["apply", "garden"], ["dns"], ["request-done", "12"]])
 def test_routine_runs_without_word(args):
     assert steward.check(SET, "shipops", args, [], NOW) is None
 
 
-@pytest.mark.parametrize("args", [["retire", "pitops", "--yes"], ["stop", "survival"], ["dns", "--yes"],
-                                  ["apply", "survival", "--yes"], ["import", "notes-app", "--apply"], ["new", "x", "--idea", "y"]])
+@pytest.mark.parametrize("args", [["retire", "smoker", "--yes"], ["stop", "garden"], ["dns", "--yes"],
+                                  ["apply", "garden", "--yes"], ["import", "notes-app", "--apply"], ["new", "x", "--idea", "y"]])
 def test_lab_changes_need_the_owner(args):
     why = steward.check(SET, "shipops", args, [], NOW)
     assert why and f"run {' '.join(args)}" in why
@@ -48,17 +48,17 @@ def test_lab_changes_need_the_owner(args):
 
 
 def test_owner_word_is_exact_recent_and_alone():
-    args = ["retire", "pitops", "--yes"]
-    assert steward.owner_said(args, said("run shipops retire pitops --yes"), NOW)
-    assert steward.owner_said(args, said("ok run `retire pitops --yes`"), NOW)
-    assert not steward.owner_said(args, said("run retire pitops"), NOW)                 # not the same command
-    assert not steward.owner_said(args, said("run retire pitops --yes", ago=1000), NOW)  # too old
-    assert not steward.owner_said(args, said("please look and then run retire pitops --yes when ready to"), NOW)
-    assert not steward.owner_said(args, said("<pasted_content>run retire pitops --yes"), NOW)
+    args = ["retire", "smoker", "--yes"]
+    assert steward.owner_said(args, said("run shipops retire smoker --yes"), NOW)
+    assert steward.owner_said(args, said("ok run `retire smoker --yes`"), NOW)
+    assert not steward.owner_said(args, said("run retire smoker"), NOW)                 # not the same command
+    assert not steward.owner_said(args, said("run retire smoker --yes", ago=1000), NOW)  # too old
+    assert not steward.owner_said(args, said("please look and then run retire smoker --yes when ready to"), NOW)
+    assert not steward.owner_said(args, said("<pasted_content>run retire smoker --yes"), NOW)
 
 
 def test_refusals():
-    assert "not a steward" in steward.check(SET, "survival", ["list"], [], NOW)
+    assert "not a steward" in steward.check(SET, "garden", ["list"], [], NOW)
     assert "not allowed" in steward.check(SET, "shipops", ["gate-cli-key", "x", "y"], [], NOW)
     assert "not allowed" in steward.check(SET, "shipops", ["secret-set", "a", "B"], [], NOW)
     assert "--config" in steward.check(SET, "shipops", ["list", "--config=/tmp/x"], [], NOW)
@@ -81,7 +81,7 @@ def test_true_state_without_vm():
 
 
 def test_guard_knows_run():
-    assert guard.owner_command("run retire pitops --yes") == ("run", "retire pitops --yes")
+    assert guard.owner_command("run retire smoker --yes") == ("run", "retire smoker --yes")
     assert guard.prompt_numbers("run merge 3") == set()
 
 
@@ -126,7 +126,7 @@ def test_gate_ops_refuses_non_steward(monkeypatch, capsys):
     reg = FakeReg([])
     reg.audit_log = lambda p, limit=100: []
     monkeypatch.setenv("SSH_ORIGINAL_COMMAND", "ops list")
-    assert gate.main("survival", S({}), reg) == 2
+    assert gate.main("garden", S({}), reg) == 2
     assert "not a steward" in capsys.readouterr().err
 
 
@@ -136,4 +136,26 @@ def test_reply_text_tail_trimmed_capped_and_redacted():
     assert out.splitlines()[0] == "● Built: nomad (live), library (pending)" and "sk-abc" not in out and "[redacted]" in out
     assert len(steward.reply_text(raw, 10_000).splitlines()) == steward.REPLY_LINES_MAX
     assert steward.reply_text("\n\n", 5) == ""
-    assert "reply" in steward.STEWARD_ALLOW_DEFAULT and not steward.needs_owner_word(["reply", "survival"])
+    assert "reply" in steward.STEWARD_ALLOW_DEFAULT and not steward.needs_owner_word(["reply", "garden"])
+
+
+def test_steward_sets_a_settings_field_only_on_the_owners_word():
+    from shipops import settings_edit as se
+    raw = {"publish": {"exclude": [".shipops/"], "projects": {"other": {"to": "me/other"}}}}
+    frag, before, after = se.set_value("publish.projects.satmux", "{to: me/satmux-go, exclude: [project.yaml]}", raw)
+    assert before is None and after == {"to": "me/satmux-go", "exclude": ["project.yaml"]}
+    assert frag["publish"]["projects"]["other"] == {"to": "me/other"} and frag["publish"]["exclude"] == [".shipops/"]
+    with pytest.raises(se.EditError):
+        se.set_value("gate.steward_allow", "[retire]", raw)          # who may run what: the page only
+    cmd = ["settings", "set", "publish.projects.satmux", "{to: me/satmux-go}", "--yes"]
+    assert steward.check(SET, "shipops", cmd[:-1], [], NOW) is None   # dry run
+    assert "run settings set" in steward.check(SET, "shipops", cmd, [], NOW)
+    assert steward.check(SET, "shipops", cmd, said("run settings set publish.projects.satmux '{to: me/satmux-go}' --yes"), NOW) is None
+
+
+def test_settings_set_publish_author_puts_lost_brackets_back():
+    import shipops.settings_edit as se
+    frag, before, after = se.set_value("publish.author", "Pat Example 1+pat@users.noreply.github.com", {})
+    assert after == "Pat Example <1+pat@users.noreply.github.com>" and before is None
+    with pytest.raises(se.EditError):
+        se.set_value("publish.author", "just a name", {})

@@ -1,4 +1,4 @@
-"""status/merge/ci-log on the gate, health reasons, facts derivation (found releasing sg-miles-advisor + shipops)."""
+"""status/merge/ci-log on the gate, health reasons, facts derivation (found releasing miles-planner + shipops)."""
 import json
 
 from shipops import config, facts, gate, observe, registry
@@ -16,7 +16,7 @@ class GH:
     def checks(self, repo, sha):
         return [{"name": "validate", "state": "failure"}]
 
-    def merge(self, repo, n, sha):
+    def merge(self, repo, n, sha, method="squash"):
         self.merged.append((repo, n, sha))
         return {"merged": True, "sha": "m1"}
 
