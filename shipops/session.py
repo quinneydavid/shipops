@@ -23,6 +23,11 @@ class LoginHealth:
     expires_at: str | None
     detail: str
 
+    def observation(self, now: float | None = None) -> dict:
+        """Timestamp the login check independently of VM activity. Never persist the detail."""
+        return {"login": self.state, "login_expires": self.expires_at,
+                "login_at": time.time() if now is None else now}
+
 
 def ssh(host: str, command: str, timeout: int = 60, check: bool = True) -> str:
     r = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", host,
@@ -30,6 +35,8 @@ def ssh(host: str, command: str, timeout: int = 60, check: bool = True) -> str:
                        capture_output=True, text=True, timeout=timeout)
     if check and r.returncode != 0:
         raise SessionError(f"ssh {host}: exit {r.returncode}: {r.stderr.strip()[:300]}")
+    if r.returncode != 0 and not r.stdout.strip():          # unchecked and silent: say why, instead of "no answer"
+        return f"[exit {r.returncode}] {r.stderr.strip()[-300:]}"
     return r.stdout
 
 
@@ -39,16 +46,21 @@ def parse_auth_status(raw: str, now: datetime | None = None, renew_days: int = 3
         data = json.loads(raw)
     except json.JSONDecodeError:
         return LoginHealth("unknown", None, "auth status did not return JSON")
-    if not isinstance(data, dict) or "loggedIn" not in data:      # claude not found / failed: no answer is not a logout
+    if not isinstance(data, dict) or type(data.get("loggedIn")) is not bool:      # claude not found / failed: no answer is not a logout
         return LoginHealth("unknown", None, "no answer from claude auth status")
     if not data.get("loggedIn"):
         return LoginHealth("needs_login", None, "not logged in")
+    if not isinstance(data.get("authMethod"), str) or not data["authMethod"].strip():
+        return LoginHealth("unknown", None, "no auth method reported")
     if data.get("authMethod") != "claude.ai":
         return LoginHealth("wrong_auth", None, f"authMethod={data.get('authMethod')} (API billing risk)")
     exp = data.get("loginExpiresAt")
-    if exp:
-        when = datetime.fromisoformat(exp.replace("Z", "+00:00"))
-        left = (when - (now or datetime.now(timezone.utc))).total_seconds() / 86400
+    if exp is not None:
+        try:
+            when = datetime.fromisoformat(exp.replace("Z", "+00:00"))
+            left = (when - (now or datetime.now(timezone.utc))).total_seconds() / 86400
+        except (AttributeError, TypeError, ValueError, OverflowError):
+            return LoginHealth("unknown", None, "invalid login expiry")
         if left <= 0:
             return LoginHealth("needs_login", exp, "login expired")
         if left <= renew_days:
@@ -68,13 +80,22 @@ def login_health(host: str) -> LoginHealth:
     return parse_auth_status(raw)
 
 
+def workdir_path(project: str, workdir: str | None = None) -> str:
+    """Pure: the shell path of the project's working copy: its recorded workdir (an adopted VM keeps its own, e.g.
+    ~/projects/<name>), else ~/shipops/<project>. A leading ~ stays unquoted so the shell expands it."""
+    w = (workdir or "").strip() or f"~/shipops/{project}"
+    if w.startswith("~/"):
+        return "~/" + shlex.quote(w[2:])
+    return shlex.quote(w)
+
+
 def tmux(host: str, project: str, *args: str) -> str:
     return ssh(host, "tmux " + " ".join(shlex.quote(a) for a in args), check=False)
 
 
-def ensure_tmux(host: str, project: str) -> None:
+def ensure_tmux(host: str, project: str, workdir: str | None = None) -> None:
     ssh(host, f"tmux has-session -t {shlex.quote(project)} 2>/dev/null || "
-              f"tmux new-session -d -s {shlex.quote(project)} -c ~/shipops/{shlex.quote(project)}")
+              f"tmux new-session -d -s {shlex.quote(project)} -c {workdir_path(project, workdir)}")
 
 
 def pane_text(host: str, project: str, window: str = "login") -> str:
@@ -109,13 +130,17 @@ def finish_login(host: str, project: str, code: str) -> LoginHealth:
     return login_health(host)
 
 
-def ensure_repo(host: str, project: str, repo: str | None) -> str:
+def ensure_repo(host: str, project: str, repo: str | None, workdir: str | None = None) -> str:
     """Clone the project repo to exactly ~/shipops/<project> once (never elsewhere). Returns a status word.
 
     Private repos need the VM's git credential helper (scoped short-lived token from the ShipOps broker, built in
     the merge/secrets step); until that exists a private clone fails with a clear message.
     """
-    target = f"~/shipops/{shlex.quote(project)}"
+    target = workdir_path(project, workdir)
+    if workdir and workdir.rstrip("/") not in (f"~/shipops/{project}",):       # an adopted VM: its own working copy
+        out = ssh(host, f"git -C {target} rev-parse --git-dir >/dev/null 2>&1 && echo present", check=False)
+        if "present" in out:
+            return "present"
     if not repo:
         ssh(host, f"mkdir -p {target} && cd {target} && (git rev-parse --git-dir >/dev/null 2>&1 || git init -q -b main)")
         return "local-only"
@@ -131,20 +156,35 @@ def ensure_repo(host: str, project: str, repo: str | None) -> str:
 
 def agent_running(host: str, project: str) -> bool:
     """True when window 0 of the project's tmux session is running the agent (claude/opencode)."""
-    out = tmux(host, project, "display-message", "-p", "-t", f"{project}:0", "#{pane_current_command}")
-    return out.strip() in {"claude", "node", "opencode"}
+    out = tmux(host, project, "display-message", "-p", "-t", f"{project}:0", "#{pane_current_command}").strip()
+    # newer Claude Code shows its version as the process title (e.g. "2.1.42"): that is the agent too
+    return out in {"claude", "node", "opencode"} or bool(re.fullmatch(r"\d+\.\d+\.\d+\S*", out))
 
 
-def agent_command(project: str, model: str | None, prompt: str | None, resume: bool) -> str:
+def auto_mode(settings, p: dict | None = None) -> bool:
+    """Whether agent sessions run without permission prompts: the project's `auto_mode` (record extra) if set, else
+    Settings `agent.auto_mode` (default on: project VMs are disposable sandboxes, and a prompt stalls unattended
+    work). Deny rules, the gate's refusals and the other non-prompt safety stay either way."""
+    own = ((p or {}).get("extra") or {}).get("auto_mode")
+    if isinstance(own, bool):
+        return own
+    v = settings.get("agent.auto_mode", True) if settings is not None else True
+    return v if isinstance(v, bool) else str(v).lower() not in ("false", "no", "off", "0")
+
+
+def agent_command(project: str, model: str | None, prompt: str | None, resume: bool, workdir: str | None = None,
+                  auto: bool = True) -> str:
     """Pure: the command that starts an interactive, remotely controllable, named session. Unit-tested."""
     parts = ["claude", "--remote-control", shlex.quote(project)]
+    if auto:
+        parts += ["--permission-mode", "bypassPermissions"]
     if model:
         parts += ["--model", shlex.quote(model)]
     if resume:
         parts.append("--continue")
     if prompt:
         parts.append(shlex.quote(prompt))
-    return f"cd ~/shipops/{shlex.quote(project)} && " + " ".join(parts)
+    return f"cd {workdir_path(project, workdir)} && " + " ".join(parts)
 
 
 # Claude Code hooks -> session state. Stop = the turn is over (waiting for the next message); Notification = a
@@ -188,7 +228,7 @@ def hooks_script() -> str:
 def onboarding_script(project: str) -> str:
     """Pure: a python3 one-shot that pre-answers Claude Code's first-run questions in ~/.claude.json (theme picker,
     onboarding, trust for the project folder), merged into the file the login wrote, never replacing it.
-    Without it a fresh VM's session waits forever on the theme screen (16 Nov, hello-shipops). Unit-tested."""
+    Without it a fresh VM's session waits forever on the theme screen (16 Nov, hello-app). Unit-tested."""
     return ("python3 - <<'PY'\n"
             "import json, os, pathlib\n"
             "p = pathlib.Path.home() / '.claude.json'\n"
@@ -230,11 +270,11 @@ def prepare_claude(host: str, project: str) -> None:
 
 
 def start_agent(host: str, project: str, model: str | None, prompt: str | None = None,
-                resume: bool = False, timeout: int = 90) -> str | None:
+                resume: bool = False, timeout: int = 90, workdir: str | None = None, auto: bool = True) -> str | None:
     """Start the agent in tmux window 0 and return the claude.ai/code session link if it is printed."""
     prepare_claude(host, project)
-    ensure_tmux(host, project)
-    tmux(host, project, "send-keys", "-t", f"{project}:0", agent_command(project, model, prompt, resume), "Enter")
+    ensure_tmux(host, project, workdir)
+    tmux(host, project, "send-keys", "-t", f"{project}:0", agent_command(project, model, prompt, resume, workdir, auto), "Enter")
     deadline = time.time() + timeout
     while time.time() < deadline:
         m = SESSION_URL_RE.search(pane_text(host, project, "0"))

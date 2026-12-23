@@ -173,14 +173,14 @@ class FakeProc:
         return self.code
 
 
-def make_station(tmp_path, idle=300):
-    tuning = tmp_path / "tuning"
+def make_station(tmp_path, idle=300, profile="standard"):
+    tuning = tmp_path / ("tuning" if profile == "standard" else "tuning-native")
     tuning.mkdir()
     for i in range(4):
         (tuning / f"tune_{i:03d}.ts").write_bytes(b"x")
     (tuning / "tuning.m3u8").write_text("#EXTM3U\n" + "".join(f"#EXTINF:2.000000,\ntune_{i:03d}.ts\n" for i in range(4)) +
                                         "#EXT-X-ENDLIST\n")
-    opts = tvstream.options({}, env={}, workdir=str(tmp_path), idle=idle)
+    opts = tvstream.options({}, env={}, workdir=str(tmp_path), idle=idle, profile=profile)
     now = {"t": 1000.0}
     procs = []
 
@@ -388,7 +388,7 @@ def test_pcm_from_wav_resamples_and_downmixes():
 def test_mixer_plays_lines_in_turn_and_pads_with_silence():
     from shipops import tvrender as r
     t = [0.0]
-    m = r.Mixer(rate=100, cut_after=3.0, stale=12.0, clock=lambda: t[0])
+    m = r.Mixer(rate=100, stale=12.0, clock=lambda: t[0])
     assert m.read(5) == bytes(10) and not m.busy()
     m.add(b"\x01\x00" * 10, "ROOK")
     m.add(b"\x02\x00" * 10, "VERA")                  # Vera waits for Rook
@@ -399,14 +399,15 @@ def test_mixer_plays_lines_in_turn_and_pads_with_silence():
     assert m.spoken == 2
 
 
-def test_rook_cuts_in_on_a_long_line_and_stale_lines_are_dropped():
+def test_rook_waits_for_a_long_line_and_stale_lines_are_dropped():
     from shipops import tvrender as r
     t = [0.0]
-    m = r.Mixer(rate=100, cut_after=3.0, stale=12.0, clock=lambda: t[0])
+    m = r.Mixer(rate=100, stale=12.0, clock=lambda: t[0])
     m.add(b"\x01\x00" * 1000, "VERA")                # 10 s line
     m.read(10)
-    m.add(b"\x05\x00" * 10, "ROOK")                  # more than 3 s left: Rook cuts in
-    assert m.read(10) == b"\x05\x00" * 10
+    m.add(b"\x05\x00" * 10, "ROOK")                  # however long it still takes, the line is finished
+    assert m.read(990) == b"\x01\x00" * 990
+    assert m.read(len(r.GAP) // 2 + 10) == r.GAP + b"\x05\x00" * 10
     m2 = r.Mixer(rate=100, clock=lambda: t[0])
     m2.add(b"\x01\x00" * 100, "VERA")
     t[0] = 20.0                                      # queued 20 s ago: the moment has passed
@@ -543,3 +544,286 @@ def test_guide_has_the_channel_icon():
     assert "<icon" not in tv.guide_xml([])
     png = Path(__file__).parent.parent / "shipops/web/static/tv/logo.png"
     assert png.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
+
+
+def test_native_tv_profile_and_tuning_are_paired(tmp_path):
+    opts = tvstream.options({}, env={"SHIPOPS_TV_PROFILE": "native", "SHIPOPS_TV_WIDTH": "1280"},
+                            tuning_dir=str(tmp_path / "tuning"))
+    assert (opts.width, opts.height, opts.fps, opts.bitrate, opts.segment) == (1920, 1080, 30, "8M", 2)
+    assert opts.tuning_path == tmp_path / "tuning-native"
+    child = tvstream.render_command(opts)
+    assert child[child.index("--profile") + 1] == "native"
+    assert "scale=1920:1080" in " ".join(tvrender.ffmpeg_args(opts, tmp_path))
+    assert "s=1920x1080:r=30" in " ".join(tvrender.tuning_args(opts, tmp_path, None))
+    assert tvstream.options({}, env={"SHIPOPS_TV_PROFILE": "native"}, profile="standard").width == 1280
+    with pytest.raises(ValueError):
+        tvstream.options({}, env={}, profile="unknown")
+
+
+def test_picture_queue_tolerates_jitter_and_avoids_decoding_stale_frames():
+    queue = tvrender.PictureQueue()
+    queue.push("never decoded!")
+    queue.push("YQ==")
+    queue.push("Yg==")
+    assert queue.take() == b"a"
+    assert queue.take() == b"b"
+    assert queue.take() == b"b"
+    assert (queue.got, queue.fresh, queue.dropped) == (3, 2, 1)
+    assert tvrender.picture_rates(dict(elapsed=2, frames_in=80, frames_out=60, fresh=54, dropped=26)) == {
+        "capture_fps": 40, "fed_fps": 27, "frames_out": 60, "fed_repeats": 6, "fed_repeat_pct": 10, "dropped": 26}
+
+
+def test_native_requires_fresh_pictures_and_full_resolution():
+    report = dict(renderer="ANGLE (NVIDIA Tesla P4)", segments=3, segment_bytes=900000, profile="native",
+                  page_fps=30, fresh_fps=28.5, repeat_pct=5, direct=True, canvas_width=1920, canvas_height=1080)
+    assert tvrender.verdict(report, 30)["ok"]
+    for change in (dict(fresh_fps=27), dict(page_fps=20), dict(repeat_pct=7), dict(canvas_width=1280),
+                   dict(direct=False), dict(ffmpeg_exit=1)):
+        assert not tvrender.verdict({**report, **change}, 30)["ok"]
+
+
+def test_relay_uses_muxed_reserve_during_stalls(tmp_path):
+    st, now, procs, opts = make_station(tmp_path, profile="relay")
+    assert opts.width == 1920 and opts.tuning_path == tmp_path / "tuning-native"
+    assert "-hls_list_size 12" in " ".join(tvrender.ffmpeg_args(opts, tmp_path))
+    st.playlist()
+    write_live(opts, 0, 4)
+    st.tick()
+    assert st.mode == "tuning"
+    write_live(opts, 0, 5)
+    st.tick()
+    assert st.mode == "live" and st.last_live == 1
+    assert st.status()["buffer_s"] == 6
+    for seq in (2, 3, 4):
+        now["t"] += 1
+        st.tick()
+        assert st.last_live == seq - 1
+        now["t"] += 1
+        st.tick()
+        assert st.last_live == seq
+        assert st.status()["buffer_s"] == (4 - seq) * 2
+    assert st.playlist().count("seg/live/seg_00004.ts") == 1
+    write_live(opts, 5, 4)
+    now["t"] += 2
+    st.tick()
+    assert st.last_live == 5 and st.status()["buffer_s"] == 6
+    write_live(opts, 15, 5)
+    now["t"] += 2
+    st.tick()
+    assert st.last_live == 15 and st.timeline.segs[-1].disc
+    procs[-1].code = 1
+    st.tick()
+    assert st.mode == "tuning" and st.status()["buffer_s"] == 0
+
+
+def test_recognition_film_only_runs_while_tuning_a_full_hd_station(tmp_path):
+    clip = Path(tvrender.__file__).parent / "web/static/tv/patrol.mp4"
+    assert clip.is_file() and clip.read_bytes()[4:8] == b"ftyp"
+    for profile in ("relay", "native"):
+        opts = tvstream.options({}, env={}, profile=profile)
+        args = tvrender.tuning_args(opts, tmp_path, "/font.ttf", film=clip)
+        assert args[args.index("-i") + 1] == str(clip)
+        assert args[args.index("-t") + 1] == "6"
+        graph = args[args.index("-filter_complex") + 1]
+        assert "pad=1920:1080" in graph and "RECORDED PATROL" in graph and "ESTABLISHING UPLINK" in graph
+        assert str(clip) not in tvrender.ffmpeg_args(opts, tmp_path)
+        assert str(clip) not in tvrender.tuning_args(opts, tmp_path, None, film=clip)
+    standard = tvstream.options({}, env={})
+    assert str(clip) not in tvrender.tuning_args(standard, tmp_path, "/font.ttf", film=clip)
+
+
+def test_relay_plays_recorded_film_during_underrun_and_refills_before_cutting_back(tmp_path):
+    st, now, procs, opts = make_station(tmp_path, profile="relay")
+    st.playlist()
+    write_live(opts, 0, 5)
+    st.tick()
+
+    def advance():
+        previous = st.timeline.next_seq
+        now["t"] += 2
+        st.tick()
+        st.playlist()  # multiple clients should see the same broadcast
+        assert st.timeline.next_seq == previous + 1
+        return st.timeline.segs[-1]
+
+    for seq in range(2, 5):
+        assert advance().uri == f"seg/live/seg_{seq:05d}.ts"
+    cut = advance()
+    assert cut.uri == "seg/tuning/tune_000.ts" and cut.disc
+    assert st.mode == "tuning" and st.alive() and st.last_live == 4
+    write_live(opts, 0, 8)  # three fresh segments, none yet available to air
+    assert st.status()["buffer_s"] == 6
+    for i in (1, 2, 3, 0):
+        assert advance().uri == f"seg/tuning/tune_{i:03d}.ts"
+    write_live(opts, 3, 8)  # enough for playback, finish the film first
+    for i in (1, 2, 3):
+        assert advance().uri == f"seg/tuning/tune_{i:03d}.ts"
+    cut = advance()
+    assert cut.uri == "seg/live/seg_00007.ts" and cut.disc
+    assert st.mode == "live" and st.status()["buffer_s"] == 6 and len(procs) == 1
+    assert advance().uri == "seg/live/seg_00008.ts"
+
+
+def test_relay_renderer_exit_during_recorded_film_still_restarts(tmp_path):
+    st, now, procs, opts = make_station(tmp_path, profile="relay")
+    st.playlist()
+    write_live(opts, 0, 5)
+    st.tick()
+    for _ in range(4):
+        now["t"] += 2
+        st.tick()
+    assert st.mode == "tuning" and st.tuner.state == "live"
+    procs[-1].code = 1
+    st.tick()
+    assert st.tuner.state == "tuning"
+    now["t"] += 2
+    st.tick()
+    assert len(procs) == 2 and st.last_live == -1
+    write_live(opts, 0, 5)
+    st.tick()
+    assert st.mode == "live" and st.last_live == 1
+
+
+def test_mixer_hook_times_speech_and_discards_stale_responses():
+    from types import SimpleNamespace
+
+    async def check():
+        mixer = tvrender.Mixer()
+        started, finish = asyncio.Event(), asyncio.Event()
+
+        async def body():
+            return _wav(24000)
+
+        async def get(url, timeout):
+            if "who=MACHINE" in url:
+                started.set()
+                await finish.wait()
+            return SimpleNamespace(status=200, body=body)
+
+        page = SimpleNamespace(request=SimpleNamespace(get=get))
+        hook = tvrender.caster_hook(page, "https://tv.example/#/war", mixer)
+        assert await hook("Field check.", "ROOK") == 1
+        assert mixer.busy()
+        late = asyncio.create_task(hook("Acknowledged.", "MACHINE"))
+        await started.wait()
+        await hook("", "HOLD")
+        finish.set()
+        assert await late == 0
+        assert not mixer.busy()
+        assert mixer.read(20) == bytes(40)
+        assert await hook("Link restored.", "VERA") == 1
+        assert mixer.read(20) != bytes(40)
+        # The page must wait for the tail of Vera's report and the gap
+        # before timing the end of this one-second reply.
+        assert await hook("Acknowledged.", "MACHINE") == pytest.approx(2.15 - 20 / mixer.rate)
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize("who", ["ROOK", "VERA"])
+@pytest.mark.parametrize("on_air", [False, True])
+def test_report_lets_a_machine_finish_but_goes_before_a_waiting_one(who, on_air):
+    from types import SimpleNamespace
+
+    async def check():
+        mixer = tvrender.Mixer()
+        machine = b"\x01\x00" * 24000
+        human = b"\x02\x00" * 2400
+        if not on_air:
+            mixer.add(human, "ROOK")
+        mixer.add(machine, "MACHINE")
+        first = machine if on_air else human
+        assert mixer.read(1) == first[:2]
+
+        async def get(url, timeout):
+            return SimpleNamespace(status=204, headers={})
+
+        page = SimpleNamespace(request=SimpleNamespace(get=get))
+        hook = tvrender.caster_hook(page, "https://tv.example/#/war", mixer)
+        assert await hook("New field report.", who) == 0
+        # What had started is heard to the end. A machine still waiting is not.
+        assert mixer.read(48000) == first[2:].ljust(96000, b"\0")
+        assert not mixer.busy()
+        assert mixer.spoken == 1
+
+    asyncio.run(check())
+
+
+def test_hold_keeps_the_line_on_air_and_stop_ends_it():
+    async def check():
+        mixer = tvrender.Mixer()
+        line = b"\x01\x00" * 24000
+        hook = tvrender.caster_hook(None, "https://tv.example/#/war", mixer)
+        mixer.add(line, "VERA")
+        assert mixer.read(100) == line[:200]
+        mixer.add(line, "ROOK")
+        assert await hook("", "HOLD") == 0
+        assert mixer.read(30000) == line[200:].ljust(60000, b"\0")
+        assert not mixer.busy()
+        mixer.add(line, "VERA")
+        mixer.read(100)
+        assert await hook("", "STOP") == 0
+        assert not mixer.busy() and mixer.read(100) == bytes(200)
+
+    asyncio.run(check())
+
+
+def test_a_busy_hour_through_the_mixer_never_overlaps_or_cuts():
+    """Lines of every speaker arrive at random, faster than they can be spoken."""
+    import random
+    from types import SimpleNamespace
+
+    async def check():
+        rng, clock = random.Random(4), [0.0]
+        mixer = tvrender.Mixer(rate=100, clock=lambda: clock[0])
+        lines, heard = {}, bytearray()
+
+        async def get(url, timeout):
+            return SimpleNamespace(status=200, body=body)
+
+        async def body():
+            return wav
+
+        page = SimpleNamespace(request=SimpleNamespace(get=get))
+        hook = tvrender.caster_hook(page, "https://tv.example/#/war", mixer)
+        original, tvrender.pcm_from_wav = tvrender.pcm_from_wav, lambda data: data
+        gap, tvrender.GAP = tvrender.GAP, bytes(30)              # the same breath at this test's rate
+        try:
+            for second in range(3600):
+                clock[0] = float(second)
+                if rng.random() < .3:
+                    number = len(lines) + 1
+                    wav = number.to_bytes(2, "little") * rng.randrange(100, 900)
+                    lines[number] = len(wav) // 2
+                    await hook(f"Line {number}.", rng.choice(["ROOK", "VERA", "MACHINE"]))
+                if rng.random() < .01:
+                    await hook("", "HOLD")
+                heard += mixer.read(100)
+                assert len(mixer._queue) <= 13           # nothing waits longer than twelve seconds
+        finally:
+            tvrender.pcm_from_wav, tvrender.GAP = original, gap
+        samples = [int.from_bytes(heard[i:i + 2], "little") for i in range(0, len(heard), 2)]
+        runs = []
+        for sample in samples:
+            if runs and runs[-1][0] == sample:
+                runs[-1][1] += 1
+            else:
+                runs.append([sample, 1])
+        spoken = [(n, size) for n, size in runs if n]
+        assert len(spoken) > 300 and len({n for n, _ in spoken}) == len(spoken)
+        assert all(size == lines[n] for n, size in spoken[:-1])      # every line whole, once
+        assert all(a[0] == 0 or b[0] == 0 for a, b in zip(runs, runs[1:]))   # and a breath between two
+
+    asyncio.run(check())
+
+
+def test_mixer_reports_time_until_queued_speech_finishes():
+    mixer = tvrender.Mixer()
+    line = b"\x01\x00" * mixer.rate
+    assert mixer.add(line, "ROOK") == 1
+    mixer.read(mixer.rate // 2)
+    assert mixer.add(line, "VERA") == pytest.approx(1.65)
+    # An intercept should wait for both reports, including the breaks.
+    assert mixer.add(line, "MACHINE") == pytest.approx(2.8)
+    # Rook waits for his turn like everybody else.
+    assert mixer.add(line, "ROOK") == pytest.approx(3.95)

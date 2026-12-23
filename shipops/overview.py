@@ -64,8 +64,9 @@ def build(project: dict, prs: list[dict], requests: list[dict], live: dict | Non
             you.append(f"merge {p['number']}  ({p['repo']}: {p['title']})")
     for n in pending:
         you.append(f"{n.get('what')}" + (" (approve on the dashboard: stops the VM for a moment)" if n.get("how") == "downtime" else
+                                       " (approve on the dashboard)" if n.get("how") == "approve" else
                                           f" ({n.get('note') or 'not automatic yet'})"))
-    you += [f"request #{r['id']}: {r['what']}" for r in open_req if r["for_whom"] == "owner"]
+    you += [f"request #{r['id']}: {r['what']}" for r in reqmod.for_owner(open_req)]
     return {
         "project": project["name"], "repo": project.get("repo"), "state": project.get("state"),
         "prs": prs, "release": rel, "live": live or {},
@@ -104,6 +105,8 @@ def text(ov: dict) -> str:
         L.append(f"Routes PR waiting: {ov['routes_pr'].get('repo')}#{ov['routes_pr'].get('number')}")
     L += ["", "Requests:" if ov["requests"] else "Requests: none open"]
     L += [f"  {reqmod.line(r, ov.get('operator'))}" for r in ov["requests"]]
+    if ov["requests"] and ov.get("operator"):
+        L.append(f"  {reqmod.operator_text(ov['operator'])}")
     if ov.get("requests_recent"):
         L += ["Finished this week:"] + [f"  {reqmod.line(r)}" for r in ov["requests_recent"]]
     L += ["", "Waiting on the owner:" if ov["needs_you"] else "Waiting on the owner: nothing"]

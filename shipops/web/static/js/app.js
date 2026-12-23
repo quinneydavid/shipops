@@ -1,10 +1,10 @@
 // ShipOps front end: Home (what needs you, what is running, the pipeline), Projects (sortable list), Sessions
-// (the pinned list), project page, War Room. No build step; everything comes from /api/projects (read-only).
+// (the pinned list), project page, War Room. No build step; the War Room has its own sanitised feed.
 import { icon } from "/static/js/icons.js";
 const $app = document.getElementById("app");
 const $war = document.getElementById("war");
 let data = { projects: [], summary: { stages: [], waiting: [] } };
-let war = null, lastOk = 0, listSort = { key: "updated", dir: -1 }, listFilter = "all";
+let war = null, lastOk = null, listSort = { key: "updated", dir: -1 }, listFilter = "all";
 
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const ago = (t) => { if (!t) return ""; const s = Date.now() / 1000 - t; return s < 90 ? "just now" : s < 3600 ? `${Math.round(s / 60)} min ago` : s < 86400 ? `${Math.round(s / 3600)} h ago` : `${Math.round(s / 86400)} d ago`; };
@@ -29,7 +29,7 @@ const harness = (p) => (p.harness === "opencode" ? "OpenCode" : "Claude");
 const ownerTag = (p) => p.owner ? `<span class="tag tone-${esc(p.owner_tone || "blue")}">${esc(p.owner_label || p.owner)}</span>` : "";
 const dots = (...parts) => parts.filter((x) => x !== undefined && x !== null && x !== "").join(" · ");   // no empty " · · "
 const modelTag = (p) => (p.model ? `<span class="tag">${harness(p)} · ${esc(p.model)}</span>` : "");
-const loginTag = (p) => (!p.login || p.login === "ok" || p.login === "unknown" ? "" : `<span class="tag ${p.login_alert ? "bad" : p.login === "renew_soon" ? "warn" : ""}">${esc(p.login.replace(/_/g, " "))}</span>`);   // red only when lost mid-job
+const loginTag = (p) => (!p.login || p.login === "ok" || p.login === "unknown" || (p.login_idle && p.login === "renew_soon") ? "" : `<span class="tag ${p.login_alert ? "bad" : p.login === "renew_soon" ? "warn" : ""}">${esc(p.login.replace(/_/g, " "))}</span>`);   // red only when lost mid-job
 const busyTag = (p) => ({ busy: `<span class="tag warn">busy</span>`, overloaded: `<span class="tag bad">overloaded</span>` }[p.busyness] || "");
 const driftTag = (p) => ((p.drift || []).length ? `<span class="tag bad" title="${esc(p.drift.join("; "))}">setup problem</span>` : "");
 const hostTag = (p) => (p.runs_on === "OpenCode host" ? `<span class="tag">OpenCode host</span>` : "");
@@ -105,8 +105,8 @@ function needs() {
     for (const d of p.drift || []) items.push({ p, ic: "alert", t: `${p.name}: ${d}`, s: "setup problem on the OpenCode host", cls: "bad" });
     if (p.pipeline?.ci_failing) items.push({ p, ic: "xcircle", t: `Checks failing on ${p.name}: ${p.pipeline.ci_failing}`, s: `the pipeline stopped at checks${p.pipeline.sha ? " for " + p.pipeline.sha : ""}`, cls: "bad", link: safeUrl(p.pipeline.ci_link) });
     if (p.agents_waiting) items.push({ p, ic: "clock", t: `${p.agents_waiting} agent${p.agents_waiting === 1 ? "" : "s"} on ${p.name} waiting for you`, s: "the turn is over: reply or give the next step in the session", cls: "" });
-    for (const n of p.needs_pending || []) items.push({ p, ic: n.how === "downtime" ? "pulse" : "alert", t: `${p.name}: ${n.what}`,
-      s: n.how === "downtime" ? "stops the VM for a moment; runs when you approve" : (n.note || "not automatic yet"), cls: "", approve: n.how === "downtime" });
+    for (const n of p.needs_pending || []) items.push({ p, ic: n.how === "downtime" || n.how === "approve" ? "pulse" : "alert", t: `${p.name}: ${n.what}`,
+      s: n.how === "downtime" ? "stops the VM for a moment; runs when you approve" : n.how === "approve" ? (n.note || "runs when you approve") : (n.note || "not automatic yet"), cls: "", approve: n.how === "downtime" || n.how === "approve" });
     for (const r of p.requests || []) items.push({ p, ic: r.for_whom === "owner" ? "clock" : "alert", t: `${p.name}: request #${r.id} ${r.what}`,
       s: `${r.kind}${r.state === "taken" ? `, being handled${r.by ? " by " + r.by : ""}` : ""} · ${requestFor(r)}${r.why ? " · " + r.why.slice(0, 120) : ""}`
         + (r.for_whom !== "owner" && r.state === "open" && r.change ? ` · to do it yourself: ${r.change.slice(0, 300)}` : ""), cls: "" });
@@ -128,9 +128,9 @@ function home() {
     <div class="card kpi"><div class="l">Live apps</div><div class="v num">${s.live ?? 0}</div><div class="s">of ${s.projects ?? ps.length} projects</div></div>
     <div class="card kpi"><div class="l">Tokens</div><div class="v num">${fmtTok(tok)}</div><div class="s">${spend ? `model spend ${spend.toFixed(2)}` : "across all projects"}</div></div>
   </div>
-  ${n.length ? `<h2 class="sec">Needs you <span class="count">${n.length}</span></h2><div class="needs">${n.map((x) => `
+  ${n.length ? `<details class="needsbox" data-needs ${needsOpen() ? "open" : ""}><summary><h2 class="sec">Needs you <span class="count">${n.length}</span></h2></summary><div class="needs">${n.map((x) => `
     <div class="need ${x.cls}"><span class="ic">${icon(x.ic)}</span><div class="t"><b>${esc(x.t)}</b><span>${esc(x.s)}</span></div>
-      ${x.sys ? `<a class="btn ghost sm" href="#/settings">Settings</a>` : `${x.ic === "key" || /login/i.test(x.t) ? loginBtn(x.p, "sm") : ""}${x.link ? `<a class="btn sm" href="${esc(x.link)}" target="_blank" rel="noopener">View check</a>` : ""}${x.approve ? `<button class="btn sm" data-approve="${esc(x.p.name)}">Approve</button>` : ""}${sessionBtn(x.p, "sm")}<a class="btn ghost sm" href="#/p/${encodeURIComponent(x.p.name)}">Details</a>`}</div>`).join("")}</div>` : ""}
+      ${x.sys ? `<a class="btn ghost sm" href="#/settings">Settings</a>` : `${x.ic === "key" || /login/i.test(x.t) ? loginBtn(x.p, "sm") : ""}${x.link ? `<a class="btn sm" href="${esc(x.link)}" target="_blank" rel="noopener">View check</a>` : ""}${x.approve ? `<button class="btn sm" data-approve="${esc(x.p.name)}">Approve</button>` : ""}${sessionBtn(x.p, "sm")}<a class="btn ghost sm" href="#/p/${encodeURIComponent(x.p.name)}">Details</a>`}</div>`).join("")}</div></details>` : ""}
   ${active.length ? `<h2 class="sec">Working now <span class="count">${active.length}</span></h2><div class="active">${active.map((p) => `
     <div class="card acard"><div class="h">${pulse(p)}<b><a href="#/p/${encodeURIComponent(p.name)}" style="color:inherit">${esc(p.name)}</a></b>${ownerTag(p)}</div>
       <div class="muted" style="font-size:13px">${dots(esc(p.stage), p.model ? `${harness(p)} · ${esc(p.model)}` : "", agentsText(p))}</div>
@@ -217,7 +217,7 @@ function fieldInput(f, v) {
   if (f.type === "list" && f.options?.length) return f.options.map((o) => `<label class="pick"><input type="checkbox" data-sf="${esc(f.path)}" data-opt="${esc(o)}" ${(v || []).includes(o) ? "checked" : ""}> ${esc(o)}</label>`).join("");
   if (f.type === "yaml") return `<textarea id="${esc(id)}" rows="${Math.max(4, (v ? jsyaml(v).split("\n").length : 0) + 1)}" data-sf="${esc(f.path)}" data-yaml="1" spellcheck="false" style="font-family:var(--mono,monospace)" placeholder="YAML">${esc(v ? jsyaml(v) : "")}</textarea>`;
   if (f.type === "list" || f.type === "regexlist") return `<textarea id="${esc(id)}" rows="${Math.max(2, (v || []).length + 1)}" data-sf="${esc(f.path)}" placeholder="one per line">${esc((v || []).join("\n"))}</textarea>`;
-  if (f.type === "choice") return `<select id="${esc(id)}" data-sf="${esc(f.path)}"><option value="">not set</option>${(f.options || []).map((o) => `<option ${o === v ? "selected" : ""}>${esc(o)}</option>`).join("")}</select>`;
+  if (f.type === "choice") return `<select id="${esc(id)}" data-sf="${esc(f.path)}"><option value="">not set</option>${(f.options || []).map((o) => `<option ${o === String(val) ? "selected" : ""}>${esc(o)}</option>`).join("")}</select>`;
   if (f.type === "int" || f.type === "number") return `<input id="${esc(id)}" type="number" ${f.min != null ? `min="${f.min}"` : ""} step="${f.type === "int" ? 1 : "any"}" value="${esc(String(val))}" data-sf="${esc(f.path)}">`;
   if (f.type === "sizes") return `<table class="sizes"><tr><th></th><th>vCPU</th><th>Memory GiB</th><th>Disk GiB</th></tr>${["s", "m", "l"].map((k) => `<tr><th>${k}</th>${["vcpu", "memory_gib", "disk_gib"].map((x) => `<td><input type="number" min="1" data-sf="${esc(f.path)}" data-size="${k}" data-x="${x}" value="${esc(String((v || {})[k]?.[x] ?? ""))}" aria-label="${k} ${x}"></td>`).join("")}</tr>`).join("")}</table>`;
   const box = `<input id="${esc(id)}" value="${esc(String(val))}" data-sf="${esc(f.path)}" ${f.type === "ref" ? 'placeholder="vault:path#KEY, env:NAME or file:/path" spellcheck="false"' : ""} autocomplete="off">`;
@@ -449,6 +449,74 @@ async function buildsPage() {
   ${imgs ? `<h2>VM golden images</h2><div class="card tablewrap"><table><thead><tr><th>Image</th><th>State</th><th>CVEs critical / high</th><th>Smoke test</th><th>Built</th></tr></thead><tbody>${imgs}</tbody></table></div>` : ""}`;
 }
 
+// --- Runners: launcher pools and VMs, job sources, shared builders, recent log -------------------------------------
+async function runnersPage() {
+  let r;
+  try { r = await (await fetch("/api/runners")).json(); } catch { return `<h1>Runners</h1><p class="muted">Could not load the runners just now.</p>`; }
+  const pct = (u, m) => (m ? (100 * u) / m : 0);
+  const arcCard = (p) => { const a = p.arc; return `<div class="card"><div class="h"><b>${esc(p.name)}</b>
+      <span class="dim" style="font-size:12px">Linux (Kubernetes) · scale set, reported only${a && a.org ? " · " + esc(a.org) : ""}</span></div>
+      ${!a ? `<p class="muted">Not read yet.</p>` : a.error ? `<p class="muted">Not readable: ${esc(a.error)}</p>` : `
+      <div class="meters" style="grid-template-columns:repeat(3,minmax(0,1fr))">
+        ${meter("Runners busy", `${a.busy} / ${a.max || "-"}`, a.max ? pct(a.busy, a.max) : 0, a.max && a.busy >= a.max ? "hot" : "")}
+        ${meter("Idle", `${a.idle}`, 0)}
+        ${meter("Jobs queued", `${a.queued}`, 0, a.queued ? "warm" : "")}</div>
+      <div class="muted" style="font-size:13px;margin-top:6px">labels ${a.labels.map((l) => `<code>${esc(l)}</code>`).join(" ")}</div>`}</div>`; };
+  const pools = r.pools.map((p) => p.provider === "arc" ? arcCard(p) : `<div class="card"><div class="h"><b>${esc(p.name)}</b>
+      <span class="dim" style="font-size:12px">${esc(p.provider)}${p.platform ? " · " + esc(p.platform) : ""}${p.template ? " · template " + esc(String(p.template).slice(0, 24)) : ""}</span></div>
+      <div class="meters" style="grid-template-columns:repeat(3,minmax(0,1fr))">
+        ${meter("VMs in use", `${p.busy} / ${p.slots}`, pct(p.busy, p.slots), p.busy >= p.slots ? "hot" : "")}
+        ${meter("vCPU given", `${p.cpu.used} / ${p.cpu.max}`, pct(p.cpu.used, p.cpu.max))}
+        ${meter("RAM given", `${p.ram_gib.used} / ${p.ram_gib.max} GiB`, pct(p.ram_gib.used, p.ram_gib.max))}</div>
+      ${p.live ? `<div class="meters" style="grid-template-columns:repeat(2,minmax(0,1fr));margin-top:6px">
+        ${meter("CPU used now", `${p.live.cpu_pct}%`, p.live.cpu_pct, p.live.cpu_pct > 85 ? "hot" : p.live.cpu_pct > 60 ? "warm" : "")}
+        ${meter("Memory used now", `${p.live.mem_pct}%`, p.live.mem_pct, p.live.mem_pct > 90 ? "hot" : "")}</div>` : ""}
+      <div class="muted" style="font-size:13px;margin-top:6px">${p.warm} warm (keeps ${p.warm_target}) · ${p.starting} starting${p.live ? ` · live use averaged over ${p.live.vms} VM(s), from Prism` : ""}</div></div>`).join("");
+  const vms = r.vms.map((v) => `<tr><td><code>${esc(v.name)}</code></td><td>${esc(v.pool)}</td>
+      <td><span class="tag ${v.state === "running" ? "gold" : v.state === "warm" ? "ok" : ""}">${esc(v.state)}</span></td>
+      <td>${esc(v.repo || "-")}${v.job ? `<div class="dim" style="font-size:12px">job ${esc(v.job)}</div>` : ""}</td><td>${esc(v.source || "-")}</td>
+      <td class="num">${v.cpu_pct == null ? '<span class="dim">-</span>' : `${v.cpu_pct}%`}</td><td class="num">${v.mem_pct == null ? '<span class="dim">-</span>' : `${v.mem_pct}%`}</td><td class="num">${dur(v.age_s)}</td></tr>`).join("");
+  const sources = r.sources.map((s) => `<tr><td><b>${esc(s.name)}</b></td><td>${esc(s.org)}</td><td>${s.labels.map((l) => `<code>${esc(l)}</code>`).join(" ")}</td>
+      <td>${s.pools.map(esc).join(", ")}</td><td class="num">${s.running} / ${s.max_parallel}</td></tr>`).join("");
+  const job = (j) => `<div style="font-size:13px"><a href="#/runners/log/${j.id}">#${j.id}</a> ${esc(j.project)} ${esc(j.mode === "run" ? "run" : j.target)}
+      <span class="tag ${j.state === "done" ? "ok" : j.state === "failed" ? "bad" : "gold"}">${esc(j.state)}</span> <span class="dim">${dur(j.secs)} · ${ago(j.when)}</span></div>`;
+  const hostm = (h) => !h ? "" : h.error ? `<div class="muted" style="font-size:12px">use not readable: ${esc(h.error)}</div>` : `<div class="meters" style="grid-template-columns:repeat(3,minmax(0,1fr));margin:6px 0">
+      ${h.cpu_pct != null ? meter("CPU", `${h.cpu_pct}%`, h.cpu_pct, h.cpu_pct > 85 ? "hot" : h.cpu_pct > 60 ? "warm" : "") : ""}
+      ${h.mem_pct != null ? meter("Memory", `${h.mem_used_gib} / ${h.mem_total_gib} GiB`, h.mem_pct, h.mem_pct > 90 ? "hot" : "") : ""}
+      ${h.disk_pct != null ? meter("Disk", `${h.disk_used_gib} / ${h.disk_total_gib} GiB`, h.disk_pct, h.disk_pct > 90 ? "hot" : h.disk_pct > 75 ? "warm" : "") : ""}</div>`;
+  const builders = r.builders.map((b) => `<div class="card"><div class="h"><b>${esc(b.name)}</b><span class="dim" style="font-size:12px">${esc(b.kind)} · ${b.queued} queued</span></div>
+      ${hostm(b.host)}
+      ${b.running.length ? `<h4>Running</h4>${b.running.map(job).join("")}` : '<div class="muted" style="font-size:13px">Idle</div>'}
+      ${b.recent.length ? `<h4 style="margin-top:8px">Recent</h4>${b.recent.map(job).join("")}` : ""}</div>`).join("");
+  const log = r.log.map((l) => `<tr><td class="muted num" style="white-space:nowrap">${ago(l.ts)}</td><td>${esc(l.action)}</td><td>${esc(l.project)}</td>
+      <td style="font-size:12px;overflow-wrap:anywhere">${esc(l.text)}</td></tr>`).join("");
+  return `<div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:6px"><h1>Runners</h1>${r.demo ? '<span class="tag gold">DEMO</span>' : ""}</div>
+  <p class="muted" style="margin:0 0 16px">CI jobs and builds in throwaway VMs (launcher pools) and on the shared builders. Resources are what each live VM was given.</p>
+  <h2>Pools</h2><div class="bactive">${pools || '<p class="muted">No pools set up (Settings: launcher.pools).</p>'}</div>
+  <h2>Live VMs</h2><div class="card tablewrap"><table><thead><tr><th>VM</th><th>Pool</th><th>State</th><th>Job</th><th>Source</th><th>CPU</th><th>Memory</th><th>Age</th></tr></thead>
+    <tbody>${vms || '<tr><td colspan="8" class="muted">No VMs right now.</td></tr>'}</tbody></table></div>
+  <h2>Job sources</h2><div class="card tablewrap"><table><thead><tr><th>Source</th><th>Org / repo</th><th>Labels</th><th>Pools</th><th>Running</th></tr></thead>
+    <tbody>${sources || '<tr><td colspan="5" class="muted">No job source: queued GitHub jobs are not picked up by the pools.</td></tr>'}</tbody></table></div>
+  <h2>Shared builders</h2><div class="bactive">${builders || '<p class="muted">No builders.</p>'}</div>
+  <h2>Log</h2><div class="card tablewrap"><table><thead><tr><th>When</th><th>What</th><th>Project</th><th>Detail</th></tr></thead>
+    <tbody>${log || '<tr><td colspan="4" class="muted">Nothing yet.</td></tr>'}</tbody></table></div>`;
+}
+async function runnerLogPage(id) {
+  let r;
+  try { r = await (await fetch(`/api/runners/log/${id}`)).json(); } catch { r = { text: "Could not load the log." }; }
+  return `<p><a href="#/runners">&larr; Runners</a></p><h1>Job #${esc(id)} ${r.state ? `<span class="tag">${esc(r.state)}</span>` : ""}</h1>
+  <div class="card"><pre style="white-space:pre-wrap;overflow-wrap:anywhere;font-size:12px;max-height:70vh;overflow:auto">${esc(r.text || r.error || "(no log)")}</pre></div>`;
+}
+
+// "Needs you" open or folded: remembered per browser (default open)
+function needsOpen() { try { return localStorage.getItem("needsOpen") !== "0"; } catch { return true; } }
+document.addEventListener("toggle", (e) => {
+  if (e.target.matches && e.target.matches("details[data-needs]")) { try { localStorage.setItem("needsOpen", e.target.open ? "1" : "0"); } catch {} }
+}, true);
+
+if (location.pathname === "/war" && !location.hash) history.replaceState(null, "", "#/war");
+let feed = null, feedCursor = null, startingWar = false, generation = 0;
+const inWar = () => location.hash.startsWith("#/war");
 async function route() {
   const hash = location.hash || "#/board";
   document.querySelectorAll("[data-nav]").forEach((a) => {
@@ -456,18 +524,39 @@ async function route() {
     a.classList.toggle("on", on); if (on) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current");
   });
   const isWar = hash.startsWith("#/war"), broadcast = isWar && /[?&]broadcast=1/.test(hash);
+  if (!isWar && !$war.hidden) war?.leave?.();
   $war.hidden = !isWar; $app.hidden = isWar;
   document.body.classList.toggle("broadcast", broadcast);   // #/war?broadcast=1: the TV renderer's view, no chrome
   tvButton(isWar && !broadcast);
   if (isWar) {
-    if (!war) { const mod = await import("/static/js/war3d.js"); war = await mod.start($war); }
-    war.update(data.projects);
+    // One route owns startup. Later polls replace the board it will hand
+    // to the scene when the models are ready.
+    if (!feed || startingWar) return;
+    if (!war) {
+      startingWar = true;
+      try {
+        const mod = await import("/static/js/war3d.js");
+        war = await mod.start($war, feed.projects);
+      } finally { startingWar = false; }
+    }
+    if (inWar() && feed) {
+      if (war.outgrown?.(feed.projects)) return location.reload();
+      war.update(feed.projects, feed.events, feed.environment, lastOk.wall, feed.builders, {
+        poll: lastOk,
+        pools: feed.pools, golden_images: feed.golden_images, retired: feed.retired,
+        recap: feed.recap, league: feed.league,
+      });
+      feedCursor = feed.cursor;
+      feed.events = [];
+    }
     return;
   }
   const y = window.scrollY;
   if (hash.startsWith("#/list")) $app.innerHTML = list();
   else if (hash.startsWith("#/sessions")) $app.innerHTML = sessions();
   else if (hash.startsWith("#/builds")) $app.innerHTML = await buildsPage();
+  else if (hash.startsWith("#/runners/log/")) $app.innerHTML = await runnerLogPage(hash.split("/").pop());
+  else if (hash.startsWith("#/runners")) $app.innerHTML = await runnersPage();
   else if (hash.startsWith("#/settings")) $app.innerHTML = await settingsPage();
   else if (hash.startsWith("#/p/")) {
     $app.innerHTML = await detail(decodeURIComponent(hash.slice(4)));
@@ -480,14 +569,18 @@ async function route() {
 
 // ShipOps TV: the button shows on the War Room only when the dashboard has a stream configured (/api/tv)
 let tv = null;
-const tvConf = fetch("/api/tv").then((r) => r.json()).catch(() => ({ enabled: false }));
+let tvConf;
+function tvConfig() {
+  return tvConf ??= fetch("/api/tv").then((r) => r.json()).catch(() => ({ enabled: false }));
+}
 async function tvButton(show) {
-  const b = document.getElementById("tvbtn"), conf = await tvConf;
+  const b = document.getElementById("tvbtn"), conf = show ? await tvConfig() : {};
+  if (show && !inWar()) return;
   b.hidden = !(show && conf.enabled);
   if (b.hidden && tv?.isOpen()) tv.close();
 }
 document.getElementById("tvbtn").addEventListener("click", async () => {
-  const conf = await tvConf; if (!conf.enabled) return;
+  const conf = await tvConfig(); if (!conf.enabled) return;
   tv = tv || (await import("/static/js/tvplayer.js"));
   if (tv.isOpen()) tv.close(); else tv.open(conf.stream_url);
 });
@@ -667,14 +760,48 @@ document.getElementById("theme").addEventListener("click", () => {
   themeIcon();
 });
 
-async function refresh() {
+const feedTimeout = 45000;
+let activePoll = null;
+function updateLive() {
+  document.getElementById("live").classList.toggle("stale", !lastOk || performance.now() - lastOk.at >= feedTimeout);
+}
+
+async function refresh(navigate = false) {
+  const room = inWar(), started = performance.now();
+  // A slow TV poll can span multiple timer ticks. Don't supersede it on
+  // every tick or all replies slower than the interval will be discarded.
+  if (room && (activePoll || lastOk)) updateLive();
+  if (activePoll) {
+    if (room && !navigate && started - activePoll.started < feedTimeout) return;
+    activePoll.controller.abort();
+  }
+  const poll = room ? {started, controller:new AbortController()} : null;
+  activePoll = poll;
+  const id = ++generation;
+  const since = feedCursor ? "?since=" + encodeURIComponent(feedCursor) : "";
   try {
-    const r = await fetch("/api/projects");
-    data = await r.json(); lastOk = Date.now();
-    document.getElementById("demo").hidden = !data.demo; window.__shipopsDemo = data.demo;
-  } catch (e) { /* keep the last data on a blip */ }
-  document.getElementById("live").classList.toggle("stale", Date.now() - lastOk > 45000);
-  if (location.hash.startsWith("#/settings") && (ghEdit || secEdit || [...document.querySelectorAll("input[data-tok]")].some((x) => x.value || x === document.activeElement))) { /* editing or pasting: keep the page */ }
+    const r = room ? await fetch("/api/tv/feed" + since, {signal:poll.controller.signal}) : await fetch("/api/projects");
+    if (!r.ok) throw Error(r.status);
+    const next = await r.json();
+    if (id !== generation || room !== inWar() || !Array.isArray(next.projects)) return;
+    if (room) {
+      // A suspended tab may finish reading the body before the next tick.
+      if (performance.now() - started >= feedTimeout) { updateLive(); return; }
+      feed = next;
+      // An empty baseline is safe to acknowledge immediately. Until the
+      // scene consumes events, let the journal replay or withdraw them.
+      if (!next.events?.length) feedCursor = next.cursor;
+    } else data = next;
+    // A failed refresh reuses the last successful delivery. The journal
+    // cursor can stay unchanged across distinct polls of the same board.
+    lastOk = {id, at: performance.now(), wall: Date.now()};
+    document.getElementById("demo").hidden = !next.demo;
+    window.__shipopsDemo = next.demo;
+  } catch (e) { if (id !== generation || room !== inWar()) return; }
+  finally { if (activePoll === poll) activePoll = null; }
+  updateLive();
+  if (navigate) route();
+  else if (location.hash.startsWith("#/settings") && (ghEdit || secEdit || [...document.querySelectorAll("input[data-tok]")].some((x) => x.value || x === document.activeElement))) { /* editing or pasting: keep the page */ }
   else if (!location.hash.startsWith("#/p/") || !document.querySelector(".hero")) route();
   else if (document.getElementById("pipe")) {   // project page: only the pipeline and status cards are refreshed in place
     const box = document.getElementById("pipe"), html = await pipelineHtml(box.dataset.name);
@@ -682,10 +809,16 @@ async function refresh() {
     const ob = document.getElementById("ov");
     if (ob) { const oh = await ovHtml(ob.dataset.name); if (document.getElementById("ov") === ob) ob.innerHTML = oh; }
   }
-  else if (war && location.hash.startsWith("#/war")) war.update(data.projects);
+
 }
 
 document.addEventListener("toggle", (e) => { const d = e.target; if (d.matches?.("details.cfg")) d.open ? openSections.add(d.dataset.sec) : openSections.delete(d.dataset.sec); }, true);
-window.addEventListener("hashchange", () => { window.scrollTo(0, 0); route(); });
+window.addEventListener("hashchange", () => {
+  window.scrollTo(0, 0);
+  feed = null;
+  feedCursor = null;
+  if (inWar()) { data = { projects: [], summary: { stages: [], waiting: [] } }; $app.replaceChildren(); route(); }
+  refresh(true);
+});
 refresh();
 setInterval(refresh, 15000);

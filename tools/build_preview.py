@@ -11,7 +11,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 STATIC = ROOT / "shipops" / "web" / "static"
-JS = ["war3d", "world", "env", "broadcast", "sound", "models", "fx", "life", "panel", "icons", "buildings", "harvest"]
+JS = ["war3d", "crew", "world", "env", "lighting", "realism", "broadcast", "minimap", "fielddesk", "command", "frequency", "tour", "fieldcam", "closeups", "sightlines", "recap", "airtime", "mutter", "sound", "models", "fx", "life", "panel", "operations", "armoury", "territory", "front", "frontline", "swarm", "assaults", "scouts", "outage", "bases", "supply", "ruins", "icons", "buildings", "harvest", "convoys", "harbour", "workshops", "conveyor", "skywatch", "wire", "slim", "barracks", "queues", "squads", "footmen", "officers", "damage", "evening", "salvage", "lots", "bays"]
 VENDOR = ["three.module.min.js", "three-addons/loaders/GLTFLoader.js", "three-addons/utils/BufferGeometryUtils.js",
           "three-addons/utils/SkeletonUtils.js", "three-addons/environments/RoomEnvironment.js", "three-addons/postprocessing/GTAOPass.js", "three-addons/shaders/GTAOShader.js", "three-addons/shaders/PoissonDenoiseShader.js", "three-addons/math/SimplexNoise.js", *[f"three-addons/postprocessing/{f}.js" for f in
           ("EffectComposer", "RenderPass", "UnrealBloomPass", "OutputPass", "Pass", "ShaderPass", "MaskPass")],
@@ -28,9 +28,9 @@ html, body { height: 100%; }
 body { background: var(--ground); color: var(--ink); overflow: hidden; font-family: system-ui, sans-serif; }
 [hidden] { display: none !important; }
 #war { position: fixed; inset: 0; background: var(--ground); }
-#war button, #view button { font: 12px system-ui, sans-serif; color: var(--ink); background: #1b2018; border: 1px solid var(--edge); border-radius: 4px; padding: 3px 8px; cursor: pointer; }
+#view button { font: 12px system-ui, sans-serif; color: var(--ink); background: #1b2018; border: 1px solid var(--edge); border-radius: 4px; padding: 3px 8px; cursor: pointer; }
 #war button:focus-visible, #view button:focus-visible { outline: 2px solid #ffc857; outline-offset: 2px; }
-#view { position: fixed; left: max(12px, env(safe-area-inset-left, 0px)); top: calc(52px + env(safe-area-inset-top, 0px)); z-index: 5; display: flex; gap: 4px; }
+#view { margin:6px 0; display:flex; gap:4px; }
 #view button[aria-pressed="true"] { background: #ffc857; color: #1a1206; border-color: #ffc857; }
 @media (max-width: 700px) { #view { top: calc(92px + env(safe-area-inset-top, 0px)); } }
 #loading { position: fixed; inset: 0; display: grid; place-items: center; font: 600 15px system-ui, sans-serif; letter-spacing: .08em; color: var(--ink); pointer-events: none; }
@@ -49,13 +49,20 @@ const war = await mod.start(document.getElementById("war"));
 document.getElementById("loading").hidden = true;
 war.update(projects);
 const views = { "v-live": null, "v-night": { hour: 22 }, "v-storm": { kind: "storm", hour: 15 }, "v-dawn": { hour: 18.9 } };
-const bar = document.getElementById("view"); bar.hidden = false;
+const bar = document.getElementById("view"); document.querySelector(".wr-preview").appendChild(bar); bar.hidden = false;
 bar.addEventListener("click", (e) => { const b = e.target.closest("button"); if (!b) return;
   for (const x of bar.querySelectorAll("button")) x.setAttribute("aria-pressed", String(x === b));
   war.setView(views[b.id]); });
 setInterval(() => war.update(projects), 10000);
 </script>
 """
+
+
+def game_models():
+    """Ship only models explicitly referenced by the game, never leftover exports."""
+    names = set(re.findall(r'"([a-z0-9-]+\.glb)"', (STATIC / "js/models.js").read_text()))
+    for name in sorted(names):
+        yield STATIC / "models" / name
 
 
 def glb_to_json(src: Path, dst: Path) -> None:
@@ -70,23 +77,26 @@ def glb_to_json(src: Path, dst: Path) -> None:
 
 def main(out: Path) -> None:
     sys.path.insert(0, str(ROOT))
-    from shipops import dashboard as d
+    from shipops import dashboard as d, tv
     if out.exists(): shutil.rmtree(out)
     (out / "js").mkdir(parents=True); (out / "models").mkdir()
+    shutil.copytree(STATIC / "audio", out / "audio")
     for name in JS:
         s = (STATIC / "js" / f"{name}.js").read_text()
         s = s.replace('"/static/js/', '"./').replace('"/static/vendor/', '"../vendor/')
         s = s.replace("loader.loadAsync(`/static/models/${f}`)", "loader.loadAsync(new URL(`../models/${f}`, import.meta.url).href)")
+        s = s.replace('fetch("/static/audio/voices.json")', 'fetch(new URL("../audio/voices.json", import.meta.url))')
+        s = s.replace('fetch(`/static/audio/${f}`)', 'fetch(new URL(`../audio/${f}`, import.meta.url))')
         s = re.sub(r'"([a-z-]+)\.glb"', r'"\1.json"', s)
         s = s.replace('fetch("/api/weather").then((r) => r.json())', WEATHER)
         (out / "js" / f"{name}.js").write_text(s)
     for v in VENDOR:
         (out / "vendor" / v).parent.mkdir(parents=True, exist_ok=True); shutil.copy(STATIC / "vendor" / v, out / "vendor" / v)
-    for g in (STATIC / "models").glob("*.glb"): glb_to_json(g, out / "models" / f"{g.stem}.json")
+    for g in game_models(): glb_to_json(g, out / "models" / f"{g.stem}.json")
     shutil.copy(STATIC / "models" / "CREDITS.md", out / "models" / "CREDITS.md")
     for page in (ROOT / "tools" / "showroom").glob("*.html"):     # model check pages (buildings.html, vehicles.html)
         shutil.copy(page, out / f"showroom-{page.stem}.html")
-    data = json.dumps([d.project_view(r) for r in d.DEMO])
+    data = json.dumps([tv.project(d.project_view(r)) for r in d.DEMO])
     (out / "index.html").write_text(PAGE.replace("DATA", data))
     print(out)
 

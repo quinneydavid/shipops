@@ -52,6 +52,7 @@ class VmRequest:
     description: str = ""
     storage_subnet_ext_id: str | None = None    # a second NIC on the storage network (NAS access without the firewall)
     kvm: bool = False                           # needs.runtime.kvm: hardware virtualization for the guest (/dev/kvm)
+    cdrom: bool = False                         # an empty CD-ROM, for the guest tools (NGT) ISO Prism inserts
 
 
 def _nic(subnet_ext_id: str, vmm_version: str, assign_ip: bool = True, mac: str | None = None) -> dict[str, Any]:
@@ -104,6 +105,9 @@ def build_vm_spec(req: VmRequest, vmm_version: str = "v4.0") -> dict[str, Any]:
                                              "imageExtId": req.image_ext_id}},
             },
         }],
+        **({"cdRoms": [{"$objectType": "vmm.v4.ahv.config.CdRom",
+                        "diskAddress": {"$objectType": "vmm.v4.ahv.config.CdRomAddress", "busType": "IDE", "index": 0}}]}
+           if req.cdrom else {}),
         "nics": [_nic(req.subnet_ext_id, vmm_version)] + ([_nic(req.storage_subnet_ext_id, vmm_version)]
                                                           if req.storage_subnet_ext_id else []),
         "guestCustomization": {
@@ -118,6 +122,36 @@ def build_vm_spec(req: VmRequest, vmm_version: str = "v4.0") -> dict[str, Any]:
             },
         },
     }
+
+
+def vm_stats_from(resp: Any) -> dict[str, float]:
+    """Pure: {cpu_pct, mem_pct} from a Prism v4 VM stats answer (the newest sample with a value)."""
+    data = (resp or {}).get("data") if isinstance(resp, dict) else None
+    stats = (data or {}).get("stats") if isinstance(data, dict) else None
+    out: dict[str, float] = {}
+    for key, name in (("hypervisorCpuUsagePpm", "cpu_pct"), ("memoryUsagePpm", "mem_pct")):
+        vals = []
+        for s in stats or []:
+            v = s.get(key) if isinstance(s, dict) else None
+            if isinstance(v, list):                      # some versions give [{timestamp, value}, ...]
+                v = next((x.get("value") for x in sorted(v, key=lambda x: x.get("timestamp", ""), reverse=True)
+                          if isinstance(x, dict) and x.get("value") is not None), None)
+            if isinstance(v, (int, float)):
+                vals.append((s.get("timestamp", ""), v))
+        if vals:
+            out[name] = round(max(vals)[1] / 10000.0, 1)
+    return out
+
+
+def task_error(task: dict) -> str:
+    """Pure: the readable part of a failed Prism task (its messages, not the envelope)."""
+    msgs = []
+    for m in task.get("errorMessages") or []:
+        if isinstance(m, dict):
+            msgs.append(" ".join(str(m.get(k)) for k in ("code", "message") if m.get(k)))
+        else:
+            msgs.append(str(m))
+    return "; ".join(x for x in msgs if x) or str(task.get("errorMessages"))[:300]
 
 
 def nic_on(vm: dict[str, Any], subnet_ext_id: str) -> dict[str, Any] | None:
@@ -210,16 +244,19 @@ class PrismClient:
             if status in TASK_OK:
                 return task
             if status in TASK_BAD:
-                raise NutanixError(f"task {ext_id} {status}: {task.get('errorMessages')}")
+                raise NutanixError(f"task {status}: {task_error(task)}")
             time.sleep(3)
         raise NutanixError(f"task {ext_id} still running after {timeout}s")
 
     @staticmethod
-    def affected_vm(task: dict[str, Any]) -> str | None:
-        for ent in task.get("entitiesAffected") or []:
+    def affected_vm(task: dict[str, Any], exclude: tuple[str, ...] = ()) -> str | None:
+        """The VM a task made or changed. `exclude`: VMs that are never the answer (a clone task lists its SOURCE
+        first, then the new VM)."""
+        ents = [e for e in task.get("entitiesAffected") or [] if e.get("extId") not in exclude]
+        for ent in ents:
             if "vm" in str(ent.get("rel", "")).lower() or "vm" in str(ent.get("$objectType", "")).lower():
-                return ent.get("extId")
-        ents = task.get("entitiesAffected") or []
+                if "disk" not in str(ent.get("rel", "")).lower():
+                    return ent.get("extId")
         return ents[0].get("extId") if ents else None
 
     # --- VMs ------------------------------------------------------------------------------------------------
@@ -249,9 +286,40 @@ class PrismClient:
                                payload, etag=etag)
         self.wait_task(body)
 
+    def shutdown(self, ext_id: str) -> str:
+        """A clean shutdown: through the guest tools (NGT) when the VM has them, else the ACPI power button (systemd
+        on the guest shuts down cleanly either way). Returns the action that worked."""
+        try:
+            self.power(ext_id, "guest-shutdown")
+            return "guest-shutdown"
+        except NutanixError:
+            self.power(ext_id, "shutdown")      # ACPI: no guest tools needed (seen: VMM-10000 without NGT)
+            return "shutdown"
+
+    def guest_tools(self, ext_id: str) -> tuple[dict[str, Any], str]:
+        """The VM's guest tools (NGT) state: isEnabled, isInstalled, isReachable, version, ... and its ETag."""
+        body, headers = self.request("GET", f"/api/vmm/{self.vmm}/ahv/config/vms/{ext_id}/guest-tools")
+        return (body or {}).get("data") or {}, headers.get("ETag") or headers.get("Etag") or ""
+
+    def insert_guest_tools(self, ext_id: str, config_only: bool = False) -> None:
+        """Prism puts the cluster's NGT ISO in the VM's CD-ROM: the full installer, or (config_only, for a VM whose
+        image already has NGT) just this VM's config and certificates, which the agent reads from the CD."""
+        _, etag = self.guest_tools(ext_id)
+        body, _ = self.request("POST", f"/api/vmm/{self.vmm}/ahv/config/vms/{ext_id}/guest-tools/$actions/insert-iso",
+                               {"capabilities": ["SELF_SERVICE_RESTORE", "VSS_SNAPSHOT"], "isConfigOnly": config_only},
+                               etag=etag or None)
+        self.wait_task(body)
+
     def resize(self, ext_id: str, vcpu: int | None = None, memory_gib: int | None = None) -> None:
-        """Full-object PUT. Raising vCPU/memory works while ON (hot-add); lowering needs the VM OFF."""
+        """Full-object PUT. Raising vCPU/memory works while ON (hot-add); lowering needs the VM OFF. While ON, CPU and
+        memory go as two updates, CPU first: AHV can refuse a hot-add that changes both at once (VMM-30102)."""
         vm, etag = self.get_vm(ext_id)
+        if vm.get("powerState") == "ON" and vcpu is not None and memory_gib is not None:
+            if int(vm.get("numSockets") or 1) * int(vm.get("numCoresPerSocket") or 1) != vcpu:
+                self.resize(ext_id, vcpu=vcpu)
+            if int(vm.get("memorySizeBytes") or 0) != memory_gib * GIB:
+                self.resize(ext_id, memory_gib=memory_gib)
+            return
         body = {k: v for k, v in vm.items() if k not in READ_ONLY_VM_FIELDS}
         if vcpu is not None:
             body["numSockets"] = vcpu
@@ -327,6 +395,17 @@ class PrismClient:
         self.wait_task(body)
 
     # --- capacity -------------------------------------------------------------------------------------------
+    def vm_stats(self, ext_id: str, window_s: int = 300) -> dict[str, float]:
+        """Live use of one VM: the latest CPU and memory usage in percent (Prism v4 VM stats; ppm -> %).
+        Empty when Prism has no sample yet."""
+        import datetime as _dt
+        end = _dt.datetime.now(_dt.timezone.utc).replace(microsecond=0)
+        start = end - _dt.timedelta(seconds=window_s)
+        fmt = lambda t: t.isoformat().replace("+00:00", "Z")   # noqa: E731
+        out = self.request("GET", f"/api/vmm/{self.vmm}/ahv/stats/vms/{ext_id}?$startTime={fmt(start)}&$endTime={fmt(end)}"
+                                  "&$samplingInterval=30&$statType=LAST")
+        return vm_stats_from(out)
+
     def cluster_load(self, cluster_ext_id: str) -> dict[str, float]:
         """Host capacity minus memory/vCPU of powered-on VMs. Endpoint shapes to verify live (see docs)."""
         mem_total = cpu_total = 0.0

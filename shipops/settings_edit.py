@@ -15,12 +15,16 @@ from typing import Any
 import yaml
 
 from . import config
+from .render import IMAGE_PATTERN, LABEL_PATTERN, image_pattern
 
 OWNER_RE = re.compile(r"^[a-z][a-z0-9-]{0,30}$")
 ACCOUNT_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$")      # GitHub login rules
 TONES = ("blue", "violet", "gold", "ok")
 DNS_PROVIDERS = ("firewalla-api", "dnsmasq-ssh")
 SECRETISH = re.compile(r"(gh[pousr]_|github_pat_|-----BEGIN|AKIA[0-9A-Z]{16}|xox[bap]-)")
+
+
+TV_SWITCHES = ("tv.collect_quota", "tv.cve_registry")
 
 
 class EditError(ValueError):
@@ -119,11 +123,28 @@ def save(settings: config.Settings, fragment: dict) -> Path:
 # Connection settings (hypervisor endpoint, Vault, secrets store, gate, state) stay file-only: a typo there would cut
 # ShipOps off from what it needs to repair itself; the page shows them read-only.
 SCHEMA: dict[str, dict] = {
+    "render": {"title": "Blender rendering", "fields": [
+        {"path": "render.image", "label": "Pinned worker image", "type": "str", "pattern": IMAGE_PATTERN,
+         "help": "Use the approved blender-worker image including its registry and SHA-256 digest."},
+        {"path": "render.label_prefix", "label": "Job label prefix", "type": "str", "pattern": LABEL_PATTERN,
+         "help": "DNS subdomain for job labels, such as render.example"},
+        {"path": "render.unmerged_projects", "label": "Projects allowed to render unmerged commits",
+         "type": "list", "check": "render_projects", "help": "Leave empty to require the default branch."}]},
+    "gpu_jobs": {"title": "GPU jobs", "fields": [
+        {"path": "gpu_jobs.media_image", "label": "Pinned media worker image", "type": "str", "pattern": image_pattern("media"),
+         "help": "Needed by every kind of GPU job: the approved media-worker image including its registry and SHA-256 digest."},
+        {"path": "gpu_jobs.generate_image", "label": "Pinned generate worker image", "type": "str",
+         "pattern": image_pattern("generate"), "help": "For the generate kind (pictures and videos from a model)."}]},
     "publish": {"title": "Publishing", "fields": [
         {"path": "publish.forbidden", "label": "Never public (patterns)", "type": "regexlist",
          "help": "Regular expressions that stop a publish when found (private IPs and *.lan are always checked)"},
         {"path": "publish.exclude", "label": "Left out of the public copy", "type": "list", "help": "Paths, e.g. .shipops/"},
-        {"path": "publish.gitleaks_config", "label": "gitleaks rules file", "type": "path", "help": "Empty = gitleaks' own rules"}]},
+        {"path": "publish.gitleaks_config", "label": "gitleaks rules file", "type": "path", "help": "Empty = gitleaks' own rules"},
+        {"path": "publish.author", "label": "Author of public commits", "type": "str",
+         "pattern": r"[^<>\n]+ <[^<>\s]+@[^<>\s]+>\Z",
+         "help": "'Name <email>' (e.g. your GitHub noreply address); empty = ShipOps. Per project: publish.projects.<p>.author"},
+        {"path": "publish.projects", "label": "Per project", "type": "yaml",
+         "help": "Where one project goes and what it leaves out, e.g. satmux: {to: myaccount/satmux-go, exclude: [project.yaml]}"}]},
     "llm": {"title": "AI models", "fields": [
         {"path": "llm.base_url", "label": "Gateway URL", "type": "url", "help": "OpenAI-compatible gateway, e.g. LiteLLM"},
         {"path": "llm.models", "label": "Models projects may use", "type": "list"},
@@ -134,14 +155,47 @@ SCHEMA: dict[str, dict] = {
         {"path": "llm.service_key", "label": "Service key", "type": "ref", "secret_name": "LITELLM_SHIPOPS_KEY"},
         {"path": "llm.team_id", "label": "Team id", "type": "str"}]},
     "tv": {"title": "ShipOps TV", "fields": [
-        {"path": "tv.discreet_owners", "label": "Discreet owners", "type": "list", "options_from": "git.owners",
-         "help": "Their projects show name, stage and busy label only"},
+        {"path": "tv.collect_quota", "label": "Collect Claude quota windows", "type": "choice",
+         "options_from": "_bool", "help": "Opt in for managed Claude VMs on the next sync-context. Custom status lines stay in place."},
+        {"path": "tv.model_tiers", "label": "War Room model tiers", "type": "yaml", "check": "tier",
+         "help": "Map public model aliases to scout, standard or artillery."},
+        {"path": "tv.model_providers", "label": "War Room compute source", "type": "yaml", "check": "provider",
+         "help": "Map public aliases to local, claude, openai, gemini or api. Display only. Does not change routing."},
+        {"path": "tv.quota_low", "label": "Low quota remaining (%)", "type": "number"},
+        {"path": "tv.quota_critical", "label": "Critical quota remaining (%)", "type": "number"},
         {"path": "tv.model", "label": "Caster model", "type": "choice", "options_from": "llm.models"},
         {"path": "tv.llm_key", "label": "Caster key", "type": "ref", "secret_name": "LITELLM_TV_KEY"},
         {"path": "tv.voice.model", "label": "Caster voice model", "type": "str",
          "help": "Text-to-speech model in the gateway; empty = Kokoro (speaches-ai/Kokoro-82M-v1.0-ONNX)"},
         {"path": "tv.voice.rook", "label": "Rook's voice", "type": "str", "help": "Kokoro voice id; empty = am_michael"},
         {"path": "tv.voice.vera", "label": "Vera's voice", "type": "str", "help": "Kokoro voice id; empty = bf_emma"},
+        {"path": "tv.voice.machine", "label": "Machine intercept voice", "type": "str",
+         "help": "Voice ID for machine dialogue only. Defaults to af_alloy."},
+        {"path": "tv.nas_monitor", "label": "Storage monitor", "type": "yaml", "check": "nas_monitor",
+         "help": "Pods that test the storage from each node: {namespace, selector, port, metric, clock}. Empty = off."},
+        {"path": "tv.local_models", "label": "Local model servers", "type": "yaml", "check": "local_models",
+         "help": "Model alias: {url, metric}, the metrics page of the server behind it. Shows whether it is up. Empty = off."},
+        {"path": "tv.gpu_monitor", "label": "Graphics card monitor", "type": "yaml", "check": "gpu_monitor",
+         "help": "Percent busy per card: {url, metric} or {namespace, selector, port, metric}. Empty = off."},
+        {"path": "tv.edge_zones", "label": "Cloudflare zones", "type": "list", "check": "edge_zones",
+         "help": "Zone IDs whose blocked requests the War Room counts. Needs the token and the map below. Empty = off."},
+        {"path": "tv.edge_token", "label": "Cloudflare analytics token", "type": "ref", "secret_name": "CLOUDFLARE_ANALYTICS_TOKEN",
+         "help": "Read-only analytics for those zones, nothing else."},
+        {"path": "tv.public_routes", "label": "Public host names", "type": "yaml", "check": "public_routes",
+         "help": "Exact public host name: project, approved by the owner. Never shown."},
+        {"path": "tv.wazuh", "label": "Wazuh alerts", "type": "yaml", "check": "wazuh",
+         "help": "The indexer: {url: https://..., level: 12}. Optional: probes and fence (rule groups or numbers), index, "
+                 "ca (file) and server_name for a private certificate. Only counts are read. Empty = off."},
+        {"path": "tv.wazuh_credential", "label": "Wazuh reader", "type": "ref", "secret_name": "WAZUH_READER",
+         "help": "user:password that may only read the alert index."},
+        {"path": "tv.log_counts", "label": "Security events in VictoriaLogs", "type": "yaml", "check": "log_counts",
+         "help": "{url, alerts, probes, fence}: one LogsQL filter for each kind you want. Only counts are read. Empty = off."},
+        {"path": "tv.log_token", "label": "VictoriaLogs token", "type": "ref", "secret_name": "LOGS_READ_TOKEN",
+         "help": "Bearer token of the proxy in front of it; empty = none."},
+        {"path": "tv.cve_registry", "label": "Open CVEs from the registry", "type": "choice", "options_from": "_bool",
+         "help": "Read Harbor's own scan summaries of released images. Uses the container registry address and credential."},
+        {"path": "tv.cve_credential", "label": "Registry scan credential", "type": "ref", "secret_name": "HARBOR_SCAN_READER",
+         "help": "user:password that may read artifacts; empty = the container registry credential."},
         {"path": "tv.stream_url", "label": "Stream URL", "type": "str", "help": "Shows the War Room's TV button, e.g. /tv/stream.m3u8"}]},
     "sizes": {"title": "Project VM sizes", "fields": [
         {"path": "hypervisor.sizes", "label": "Sizes", "type": "sizes", "help": "vCPU, memory and disk for s, m, l"}]},
@@ -190,7 +244,7 @@ SCHEMA: dict[str, dict] = {
          "help": "user@host whose ShipOps key may only run shipops-dns.sh"}]},
     "builders": {"title": "Builders (shared by all projects)", "fields": [
         {"path": "builders", "label": "Builders", "type": "yaml", "shape": "mapping", "check": "builders",
-         "help": "<name>: {kind: apple|windows, host, user, command, timeout_minutes}. command placeholders: {repo} {ref} "
+         "help": "<name>: {kind: apple|windows, host, user, command, timeout_minutes, runner: {dir, status, logs, restart}, busy_file, lock_file}. busy_file = a GitHub runner job is active (builds wait); lock_file = ShipOps writes it while a build runs (the runner orchestrator holds off). runner = its GitHub Actions runner (defaults: svc.sh in ~/actions-runner / the actions.runner.* service; `shipops builder <name> status|logs|restart`). command placeholders: {repo} {ref} "
                  "{refname} {target} {mode}. ShipOps logs in with its builder key (shipops builder-key); one job per "
                  "builder at a time. Projects name targets in project.yaml builds: [{name, builder}]"}]},
     "release": {"title": "Lab builds (release)", "fields": [
@@ -211,12 +265,22 @@ SCHEMA: dict[str, dict] = {
         {"path": "needs.gpu.resource", "label": "GPU resource name", "type": "str", "pattern": r"^[a-z0-9./-]{1,63}$",
          "help": "default nvidia.com/gpu"},
         {"path": "needs.gpu.note", "label": "Note for agents", "type": "str", "pattern": r"^[^\n]{0,300}$",
-         "help": "shown in the facts, e.g. which node and how many slots"}]},
+         "help": "shown in the facts, e.g. which node and how many slots"},
+        {"path": "needs.secrets.allowed", "label": "Vault paths projects may copy to their VM (needs.secrets)", "type": "list",
+         "help": "path prefixes, {project} = the project's name, e.g. k8s/edge/{project}. Empty = none. Each new set still needs your approval on the dashboard"}]},
     "requests": {"title": "Requests (host-side work for projects)", "fields": [
         {"path": "requests.operator_name", "label": "Who handles requests", "type": "str", "pattern": r"^[^\n]{0,60}$",
          "help": "shown instead of \"the operator\" on Needs you and to project agents, e.g. the person or the session on the lab host that takes them"},
+        {"path": "requests.operator_about", "label": "Where it runs and what it can do", "type": "str", "pattern": r"^[^\n]{0,300}$",
+         "help": "shown to project agents with each request, e.g. \"an agent on the ShipOps host: host shell, NAS, firewall, SSH to the Mac and Windows builders\""},
         {"path": "requests.taken_hours", "label": "Back to open after (hours without an update)", "type": "int", "min": 0,
-         "help": "a taken request with no request-note or other update goes back to open, so the waiting alert fires again; default 2, 0 = never"}]},
+         "help": "a taken request with no request-note or other update goes back to open, so the waiting alert fires again; default 2, 0 = never"},
+        {"path": "requests.handlers", "label": "Handlers, in turn", "type": "list",
+         "help": "names as they act (the steward project, an operator-door label), first to last, e.g. shipops then labbot; empty = one operator as above"},
+        {"path": "requests.handover_minutes", "label": "Next handler after (minutes untaken)", "type": "int", "min": 1,
+         "help": "an open request moves to the next handler after this long; a handler with no sign of life for 6 h is skipped at once; default 30"},
+        {"path": "requests.owner_after_minutes", "label": "Owner after (minutes since filed)", "type": "int", "min": 1,
+         "help": "when no handler has taken it this long after it was filed, it waits for the owner (waiting-owner); default 120"}]},
     "integrations": {"title": "Lab services ShipOps registers apps with", "fields": [
         {"path": "needs.integrations.iptv.provider", "label": "IPTV: who adds channels", "type": "str", "pattern": r"^(dispatcharr|request)$",
          "help": "dispatcharr = ShipOps adds a project's channel itself (needs.integrations: iptv); request = the operator does"},
@@ -235,12 +299,19 @@ SCHEMA: dict[str, dict] = {
     "vm": {"title": "Project VMs", "fields": [
         {"path": "vm.timezone", "label": "Time zone", "type": "str", "pattern": r"^[A-Za-z_]+(/[A-Za-z0-9_+-]+)*$"},
         {"path": "vm.apt_mirror", "label": "Package mirror", "type": "url"},
+        {"path": "vm.base_sizes", "label": "Base size per project", "type": "yaml", "shape": "mapping",
+         "help": "<project>: xs|s|m|l, or {size, disk_gib} (the disk grown online too, never shrunk): that project runs at this size from the start instead of waiting for load to grow "
+                 "it (e.g. a compiler build that needs 16 vCPU / 32 GiB). Applied live (hot-add) on the next tick "
+                 "and kept while the VM is on (not shrunk at night; still powered off after the cold days)"},
         {"path": "vm.base_size", "label": "Size VMs run at", "type": "str", "pattern": r"^(xs|s|m|l)$",
          "help": "every project VM runs at this size (default s) and grows one step at a time, up to its own size, only while an agent is short of CPU or memory"},
         {"path": "access.owner_ssh_keys", "label": "Your SSH public keys (on every VM)", "type": "list", "check": "ssh_public_key",
          "help": "one authorized_keys line each; options before the key are fine (from=\"<address>\" ssh-ed25519 AAAA... name). New VMs get them; `shipops sync-keys` adds missing ones to existing VMs (never removes)"},
         {"path": "vm.tmux_conf", "label": "tmux settings on every VM", "type": "list",
          "help": "lines added to ~/.tmux.conf when the user's own file does not set them; empty = set -g mouse on, set -g history-limit 50000"},
+        {"path": "autoscale.cold_days", "label": "Power off a project VM after this many idle days", "type": "number",
+         "help": "default 3. Idle = no commit, no agent at work, nobody connected. A VM that serves something (a route, a "
+                 "dashboard tile, a service, a running container) stays on. The next change to the project starts it again"},
         {"path": "autoscale.pressure_load_per_cpu", "label": "Grow when load per vCPU is at least", "type": "number",
          "help": "default 0.85"},
         {"path": "autoscale.pressure_mem_pct", "label": "Grow when memory use (%) is at least", "type": "int", "help": "default 85"},
@@ -261,7 +332,10 @@ SCHEMA: dict[str, dict] = {
         {"path": "pipeline.poll_seconds", "label": "Check every (seconds)", "type": "int", "min": 60}]},
     "merge": {"title": "Merging", "fields": [
         {"path": "merge.owner_only_labels", "label": "Owner-Only Labels", "type": "list",
-         "help": "ShipOps refuses to merge a PR with any of these labels; the owner merges those directly. Default: owner-only"}]},
+         "help": "ShipOps refuses to merge a PR with any of these labels; the owner merges those directly. Default: owner-only"},
+        {"path": "git.vm_merge_owners", "label": "Owners whose repos merge on the VM", "type": "list",
+         "help": "e.g. a work org the ShipOps App is not installed on: the project's agent merges with the VM's gh login, "
+                 "only after the owner's own 'merge N' (a hook checks it)"}]},
     "gitops": {"title": "GitOps changes from projects", "fields": [
         {"path": "gitops.repo", "label": "GitOps repo", "type": "str", "pattern": r"^[A-Za-z0-9._-]{1,100}$",
          "help": "In the GitHub organization; empty = the deploy repo (release.deploy_repo)"},
@@ -286,9 +360,34 @@ SCHEMA: dict[str, dict] = {
          "help": "<cluster>: {route_domain, note}: how apps on that cluster are reached"},
         {"path": "facts.cluster_domain", "label": "Cluster DNS domain", "type": "str", "help": "default cluster.local"}]},
     "agent": {"title": "Agent Guide Standards", "fields": [
+        {"path": "agent.auto_mode", "label": "Auto mode (no permission prompts)", "type": "choice", "options_from": "_bool",
+         "help": "default true: Claude sessions start with --permission-mode bypassPermissions and OpenCode allows edits and "
+                 "commands without asking. Deny rules and gate refusals still apply. A project turns it off with "
+                 "auto_mode: false on its record"},
         {"path": "agent.standards", "label": "Standards", "type": "yaml", "shape": "list", "check": "standards",
          "help": "- {name, text}: appended to the agent guide on every project VM. <PRODUCT> is replaced with the "
                  "project's product name. Projects opt out with agent_standards: false in project.yaml"}]},
+    "launcher": {"title": "Launcher (CI jobs and builds in fresh VMs)", "fields": [
+        {"path": "launcher.pools", "label": "Pools", "type": "yaml", "shape": "mapping", "check": "launcher_pools",
+         "help": "<name>: {provider: tart|nutanix|arc, ...}: tart = macOS VMs on Macs over SSH {hosts: [{host, user, max_vms}], "
+                 "template, vm: {cpu, ram_gib}, warm, cache_root, network: bridged}; nutanix = {platform, template: {vm|recovery_point}, "
+                 "slots, vm, warm, login: {user, password}}; arc = {scale_set, labels, max, org} (reported only: runners and queued jobs from GitHub). See docs/plans/launcher.md"},
+        {"path": "launcher.sources", "label": "Sources", "type": "yaml", "shape": "mapping", "check": "launcher_sources",
+         "help": "<name>: {type: github, org|repo, app: {id, installation, key (Vault ref)}, labels, pools, max_parallel, "
+                 "priority, public_repos: false} or {type: shipops} (the build queue)"},
+        {"path": "launcher.stuck_minutes", "label": "Alert when a pool job waits (minutes)", "type": "int", "min": 5,
+         "help": "default 15: a CI job no pool VM has run for this long becomes an owner request; it closes when the job moves on"},
+        {"path": "launcher.min_free_gib", "label": "Alert when a Mac host has less free (GiB)", "type": "int", "min": 10,
+         "help": "default 60: free space where a tart host keeps its VMs; cached images unused for 14 days are pruned daily"},
+        {"path": "launcher.canary", "label": "Canary", "type": "yaml", "shape": "mapping",
+         "help": "{repo: org/name, every_hours: 6, max_minutes: 60}: ShipOps commits .canary/trigger to the repo (its workflow "
+                 "runs on push) after each ShipOps release and every every_hours; a failed or unfinished run is an owner request. Empty = off"}]},
+    "infra": {"title": "Infra applies (shipops infra apply)", "fields": [
+        {"path": "operator.infra_apply_image", "label": "infra-apply image (with digest)", "type": "str",
+         "pattern": r"^[a-z0-9.-]+(:[0-9]+)?/[a-z0-9._/-]+(:[A-Za-z0-9._-]+)?@sha256:[0-9a-f]{64}$",
+         "help": "the image the pinned Job runs; a new image = bump it here AND in the GitOps admission policy (platform/core/iac/infra-apply.yaml)"},
+        {"path": "operator.infra_apply_cluster", "label": "Cluster ShipOps starts the Job in", "type": "yaml", "shape": "mapping",
+         "help": "empty = the cluster ShipOps runs in, with its own ServiceAccount; else {server, token_file|vault_role, ca_file|ca}"}]},
     "operators": {"title": "Operator access (chat bots)", "fields": [
         {"path": "gate.cli_allow", "label": "Commands an operator key may run", "type": "list",
          "help": "ShipOps subcommands allowed through the gate for keys added with `shipops gate-cli-key`; empty = list, status, new, change, login, stop, start, health, capacity, retire, doctor, secrets"}]},
@@ -324,6 +423,8 @@ def _get(raw: dict, path: str):
 
 
 def options(field: dict, raw: dict) -> list[str]:
+    if field.get("options_from") == "_bool":
+        return ["true", "false"]
     if field.get("options_from") == "_backup_providers":
         return ["hycu", "none"]
     if field.get("options_from") == "_dns_providers":
@@ -374,6 +475,8 @@ def section(name: str, body: dict, raw: dict) -> dict:
         if v in ("", None, []):
             values[p] = None
             continue
+        if p in TV_SWITCHES and type(v) is bool:
+            v = str(v).lower()
         if t in ("list", "regexlist"):
             items = [str(x).strip() for x in (v if isinstance(v, list) else str(v).splitlines()) if str(x).strip()]
             if t == "regexlist":
@@ -382,10 +485,18 @@ def section(name: str, body: dict, raw: dict) -> dict:
                         re.compile(x)
                     except re.error as e:
                         problems.append(f"{f['label']}: '{x}' is not a valid pattern ({e})")
+            if f.get("check") == "render_projects":
+                from .cloudinit import NAME_RE
+                if any(not NAME_RE.fullmatch(x) for x in items):
+                    problems.append("Rendering requires valid project names")
             if f.get("check") == "ssh_public_key":
                 from . import authkeys
                 problems += [f"{f['label']}: '{x[:40]}...' is not one public key line" for x in items
                              if not authkeys.is_public_key(x)]
+            if f.get("check") == "edge_zones":
+                from . import tvsources
+                if not tvsources.check_zones(items):
+                    problems.append(f"{f['label']}: up to 10 different zone IDs of 32 hexadecimal characters")
             v = items
         elif t in ("int", "number"):
             try:
@@ -405,6 +516,37 @@ def section(name: str, body: dict, raw: dict) -> dict:
             if v is not None and not isinstance(v, want):
                 problems.append(f"{f['label']}: must be a {'mapping' if want is dict else 'list'}")
                 continue
+            if f.get("check") in ("tier", "provider") and v:
+                from . import tv
+                if any(not tv.model_label(alias) or value not in tv.ENUMS[f["check"]] for alias, value in v.items()):
+                    problems.append(f"{f['label']}: use public model aliases and one of the listed values")
+                    continue
+            if f.get("check") == "nas_monitor" and v:
+                from . import tvsources
+                if not tvsources.check_nas_monitor(v):
+                    problems.append(f"{f['label']}: exactly namespace, selector (label=value), port, metric and clock")
+                    continue
+            if f.get("check") in ("local_models", "gpu_monitor") and v:
+                from . import tvsources
+                if not {"local_models": tvsources.check_local_models, "gpu_monitor": tvsources.check_gpu_monitor}[f["check"]](v):
+                    problems.append(f"{f['label']}: {f['help']}")
+                    continue
+            if f.get("check") in ("wazuh", "log_counts") and v:
+                from . import tvsecurity
+                if not {"wazuh": tvsecurity.check_wazuh, "log_counts": tvsecurity.check_log_counts}[f["check"]](v):
+                    problems.append(f"{f['label']}: {f['help']}")
+                    continue
+            if f.get("check") == "public_routes" and v:
+                from . import tvdefence
+                if not tvdefence.routes_valid(v):
+                    problems.append(f"{f['label']}: exact host names, each once, with a project name")
+                    continue
+            if f.get("check") in ("launcher_pools", "launcher_sources") and v:
+                from . import launcher
+                bad = launcher.check_pools(v) if f["check"] == "launcher_pools" else launcher.check_sources(v)
+                if bad:
+                    problems += bad
+                    continue
             if f.get("check") == "builders" and v:
                 from . import buildq
                 if (bad := buildq.check_builders(v)):
@@ -434,6 +576,9 @@ def section(name: str, body: dict, raw: dict) -> dict:
             v = out
         else:
             v = str(v).strip()
+            if p == "publish.author":
+                from .repos import normalize_author
+                v = normalize_author(v)
             if t == "ref" and not REF_RE.match(v):
                 problems.append(f"{f['label']}: a reference like vault:path#KEY, env:NAME or file:/path, never the value")
             elif t == "url" and not URL_RE.match(v):
@@ -445,6 +590,8 @@ def section(name: str, body: dict, raw: dict) -> dict:
         p, v = f["path"], values.get(f["path"])
         src = f.get("options_from") or ""
         pool = values[src] if values.get(src) is not None else _get(raw, src)     # what is being saved, else what is set
+        if src == "_bool":
+            pool = ["true", "false"]
         if src == "_backup_providers":
             pool = ["hycu", "none"]
         if src == "_dns_providers":
@@ -461,6 +608,13 @@ def section(name: str, body: dict, raw: dict) -> dict:
             sup = values.get(f["subset_of"]) or _get(raw, f["subset_of"]) or []
             if not set(v) <= set(sup):
                 problems.append(f"{f['label']}: must also be in the first list")
+    if name == "tv":
+        for p in TV_SWITCHES:
+            if values.get(p) is not None:
+                values[p] = values[p] == "true"
+        low, critical = values.get("tv.quota_low"), values.get("tv.quota_critical")
+        if not 0 <= (5 if critical is None else critical) <= (20 if low is None else low) <= 100:
+            problems.append("Quota thresholds require 0 ≤ critical ≤ low ≤ 100 (defaults 5 and 20)")
     if problems:
         raise EditError("; ".join(problems))
     frag: dict = {}
@@ -471,6 +625,49 @@ def section(name: str, body: dict, raw: dict) -> dict:
             node = node.setdefault(part, {})
         node[leaf] = v
     return {**frag, "_replace": list(values)}
+
+
+PAGE_ONLY = {"operators", "steward"}   # who may run what: changed on the page only, never through a door it would widen
+
+
+def field_of(key: str) -> tuple[str, dict, str | None]:
+    """Pure: (section, field, sub-key) for a key the Settings page can edit. A key one level under a YAML mapping
+    field (publish.projects.satmux) edits that one entry. Connection settings are not on the page and not here."""
+    for name, sch in SCHEMA.items():
+        for f in sch["fields"]:
+            if name in PAGE_ONLY and (key == f["path"] or key.startswith(f["path"] + ".")):
+                raise EditError(f"{key} decides who may run what: change it on the Settings page")
+            if key == f["path"]:
+                return name, f, None
+            if f["type"] == "yaml" and f.get("shape", "mapping") == "mapping" and key.startswith(f["path"] + "."):
+                sub = key[len(f["path"]) + 1:]
+                if sub and "." not in sub:
+                    return name, f, sub
+    raise EditError(f"{key} is not a setting the Settings page edits (see `shipops settings show`)")
+
+
+def set_value(key: str, text: str | None, raw: dict) -> tuple[dict, Any, Any]:
+    """Pure: the overlay fragment that sets one key (text parsed as YAML; None clears it), checked exactly like the
+    Settings page checks its section. Returns (fragment, before, after)."""
+    name, f, sub = field_of(key)
+    try:
+        value = None if text is None else (yaml.safe_load(text) if f["type"] in ("list", "regexlist", "yaml", "sizes")
+                                           else text)
+    except yaml.YAMLError as e:
+        raise EditError(f"{key}: not valid YAML ({str(e).splitlines()[0]})")
+    body = {g["path"]: _get(raw, g["path"]) for g in SCHEMA[name]["fields"]}
+    before = _get(raw, key)
+    if sub is not None:
+        cur = dict(body[f["path"]] or {})
+        if value is None:
+            cur.pop(sub, None)
+        else:
+            cur[sub] = value
+        body[f["path"]] = cur or None
+    else:
+        body[f["path"]] = value
+    frag = section(name, body, raw)
+    return frag, before, _get(frag, key)
 
 
 def json_dump(x) -> str:

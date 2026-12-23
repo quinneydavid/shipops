@@ -324,3 +324,9 @@ table.sizes input { width: 100%; box-sizing: border-box; min-height: 30px; paddi
 .bstep.bad { color: var(--bad); background: var(--bad-soft); border-color: transparent; }
 @keyframes bpulse { 50% { opacity: .55; } }
 @media (prefers-reduced-motion: reduce) { .bstep.now { animation: none; } }
+
+/* "Needs you" folds: the heading is the toggle */
+details.needsbox > summary { list-style: none; cursor: pointer; }
+details.needsbox > summary::-webkit-details-marker { display: none; }
+details.needsbox > summary h2::before { content: "\25BE"; display: inline-block; margin-right: 6px; transition: transform .15s; }
+details.needsbox:not([open]) > summary h2::before { transform: rotate(-90deg); }

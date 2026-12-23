@@ -84,8 +84,11 @@ def test_credential_helper_output():
 class FakeGH:
     def __init__(self):
         self.merged = []
+        self.methods = []
+        self.token_permissions: dict | None = None
 
     def token(self, repositories=None, permissions=None):
+        self.token_permissions = permissions
         return {"token": "ghs_x", "expires_at": "2026-11-16T12:00:00Z", "repos": repositories}
 
     def pr(self, repo, number):
@@ -94,8 +97,15 @@ class FakeGH:
     def checks(self, repo, sha):
         return [{"name": "ci", "state": "success"}]
 
+    def pr_patches(self, repo, number):
+        return []
+
+    def file(self, repo, path, ref=None):
+        return None
+
     def merge(self, repo, number, sha, method="squash"):
         self.merged.append((repo, number, sha))
+        self.methods.append(method)
         return {"merged": True, "sha": "m" * 40}
 
 
@@ -116,15 +126,24 @@ def test_gate_merge_needs_logged_prompt(env):
     assert out["ok"] is False and any("has not sent" in p for p in out["refused"]) and not gh.merged
     gate.handle("gt8", "log-prompt", s, reg, stdin_text="merge 741", gh=gh)
     out = gate.handle("gt8", f"merge gitops 741 {SHA[:12]}", s, reg, gh=gh)
-    assert out["ok"] is True and gh.merged == [("gitops", 741, SHA)]
+    assert out["ok"] is True and gh.merged == [("gitops", 741, SHA)] and gh.methods == ["squash"]   # lab repo: squash
+    gate.handle("gt8", "log-prompt", s, reg, stdin_text="merge 742", gh=gh)
+    out = gate.handle("gt8", f"merge gt8 742 {SHA[:12]}", s, reg, gh=gh)
+    assert out["ok"] is True and gh.methods[-1] == "rebase"            # own repo: commits keep their authors
 
 
 def test_gate_token_scoped_to_project_and_lab_repos(env):
     s, reg = env
-    out = gate.handle("gt8", "git-token", s, reg, gh=FakeGH())
+    gh = FakeGH()
+    out = gate.handle("gt8", "git-token", s, reg, gh=gh)
     assert out["ok"] and out["repos"] == ["gt8"] and out["scope"] == "project"
-    out = gate.handle("gt8", "git-token example-org/gitops.git", s, reg, gh=FakeGH())
+    # the project token can push workflow files (a project's VM pushes its own .github/workflows)
+    assert gh.token_permissions["workflows"] == "write"
+    assert gh.token_permissions["contents"] == "write" and gh.token_permissions["pull_requests"] == "write"
+    gh = FakeGH()
+    out = gate.handle("gt8", "git-token example-org/gitops.git", s, reg, gh=gh)
     assert out["ok"] and out["repos"] == ["gitops", "infra-repo"] and out["scope"] == "lab"
+    assert gh.token_permissions.get("workflows") is None      # lab repos stay read-only
     out = gate.handle("gt8", "git-token some-other-repo", s, reg, gh=FakeGH())
     assert out["repos"] == ["gt8"]                      # anything else: the project token, never more
 
@@ -230,9 +249,9 @@ def test_only_a_whole_owner_command_counts(text, nums):
 
 def test_release_and_publish_need_the_exact_command():
     assert guard.owner_command("release 1.2.0") == ("release", "1.2.0")
-    assert guard.owner_command("publish survival") == ("publish", "survival")
+    assert guard.owner_command("publish garden") == ("publish", "garden")
     assert guard.owner_command("ShipOps note: release 1.2.0 when ready") is None
-    assert guard.owner_command("we could publish survival next week maybe, what do you think about it overall") is None
+    assert guard.owner_command("we could publish garden next week maybe, what do you think about it overall") is None
 
 
 def test_storage_nic_spec_and_netplan():
@@ -246,3 +265,51 @@ def test_storage_nic_spec_and_netplan():
     assert nutanix.nic_on(vm, "stor") == {"mac": "50:6B:8D:00:00:01", "ip": "198.18.1.201"} and nutanix.nic_on(vm, "x") is None
     np = vmtools.storage_netplan("50:6B:8D:00:00:01")
     assert 'macaddress: "50:6b:8d:00:00:01"' in np and "use-routes: false" in np and "set-name: storage0" in np
+
+
+def test_guard_public_copy_only_publish_prs():
+    ok = facts(repo="gt8-go", public_repo="gt8-go", pr=pr(head={"ref": "shipops-publish/abc123", "sha": SHA}))
+    assert guard.check_merge(ok) == []
+    bad = facts(repo="gt8-go", public_repo="gt8-go", pr=pr(head={"ref": "shipops/gt8/x", "sha": SHA}))
+    assert any("publish branch" in p for p in guard.check_merge(bad))
+    assert any("not this project's repo" in p for p in guard.check_merge(facts(repo="gt8-go", pr=pr(head={"ref": "shipops-publish/a", "sha": SHA}))))
+
+
+def test_long_run_command_counts():
+    t = "run settings set needs.secrets.allowed '[\"secret/k8s/edge/{project}\",\"secret/k8s/core/{project}\"]' --yes"
+    assert guard.owner_command(t)[0] == "run"
+    assert guard.owner_command("merge " + "1" * 90) is None
+
+
+def test_release_word_covers_the_version_pr_and_the_deploy_pr():
+    said = [{"ts": time.time() - 1200, "text": "release 1.2.0"}]       # 20 min ago: past merge's 15, inside release's 60
+    vpr = pr(title="Release 1.2.0", head={"ref": "shipops/gt8/release-1.2.0", "sha": SHA})
+    assert guard.check_merge(facts(repo="gt8", number=12, pr=vpr, prompts=said, release_pr="1.2.0")) == []
+    assert any("has not sent" in p for p in guard.check_merge(facts(repo="gt8", number=12, pr=vpr, prompts=said, release_pr="1.3.0")))
+    assert any("has not sent" in p for p in guard.check_merge(facts(repo="gt8", number=12, pr=vpr, prompts=said)))
+    old = [{"ts": time.time() - 4000, "text": "release 1.2.0"}]
+    assert any("has not sent" in p for p in guard.check_merge(facts(repo="gt8", number=12, pr=vpr, prompts=old, release_pr="1.2.0")))
+
+
+def test_release_of():
+    p = {"extra": {"release": {"pr": 976, "deploy_repo": "gitops", "version": "1.2.0"}}}
+    assert gate.release_of(p, {}, "gitops", 976, "gt8", "gt8") == "1.2.0"
+    assert gate.release_of({"extra": {}}, {"title": "Release 1.2.0", "head": {"ref": "shipops/gt8/rel"}}, "gt8", 5, "gt8", "gt8") == "1.2.0"
+    assert gate.release_of({"extra": {}}, {"title": "Release 1.2.0", "head": {"ref": "feature"}}, "gt8", 5, "gt8", "gt8") == ""
+    assert gate.release_of({"extra": {}}, {"title": "Fix things"}, "gt8", 5, "gt8", "gt8") == ""
+
+
+def test_very_long_run_command_counts():
+    t = "run settings set launcher.pools '" + "{" + '"a":"' + "x" * 700 + '"}' + "' --yes"
+    assert guard.owner_command(t)[0] == "run"
+
+
+def test_steward_merges_another_bots_lab_pr_on_owner_word():
+    other = pr(head={"ref": "wintpl-actions-runner", "sha": SHA})
+    assert any("not shipops/gt8" in p for p in guard.check_merge(facts(repo="infra-repo", pr=other)))
+    assert guard.check_merge(facts(repo="infra-repo", pr=other, steward=True)) == []
+    no_word = facts(repo="infra-repo", pr=other, steward=True, prompts=[{"ts": time.time() - 30, "text": "merge 1"}])
+    assert any("another bot's PR" in p for p in guard.check_merge(no_word))
+    red = facts(repo="infra-repo", pr=other, steward=True, checks=[{"name": "ci", "state": "failure"}])
+    assert guard.check_merge(red)                                           # CI still counts
+    assert guard.check_merge(facts(repo="gt8", pr=other, steward=True))     # never the project repo

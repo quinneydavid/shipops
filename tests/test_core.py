@@ -128,7 +128,7 @@ from shipops import tofu
 
 def test_agent_command_named_remote_control_with_prompt():
     cmd = session.agent_command("gt8", "opus", "add tyre warnings", resume=False)
-    assert cmd.startswith("cd ~/shipops/gt8 && claude --remote-control gt8 --model opus ")
+    assert cmd.startswith("cd ~/shipops/gt8 && claude --remote-control gt8 --permission-mode bypassPermissions --model opus ")
     assert cmd.endswith("'add tyre warnings'")
     assert "--continue" in session.agent_command("gt8", None, None, resume=True)
 
@@ -211,3 +211,121 @@ def test_gate_sessions_in_a_pod_get_the_incluster_kubectl_env():
     from shipops import gate
     assert gate.incluster_env({}, True) == {"KUBERNETES_SERVICE_HOST": "kubernetes.default.svc", "KUBERNETES_SERVICE_PORT": "443"}
     assert gate.incluster_env({"KUBERNETES_SERVICE_HOST": "198.18.2.1"}, True) == {} and gate.incluster_env({}, False) == {}
+
+
+def test_sessions_run_in_auto_mode_by_default():
+    from shipops import config
+    on = config.Settings(raw={})
+    assert session.auto_mode(on) is True
+    assert "--permission-mode bypassPermissions" in session.agent_command("gt8", None, None, False)
+    assert "--permission-mode" not in session.agent_command("gt8", None, None, False, auto=False)
+    off = config.Settings(raw={"agent": {"auto_mode": "false"}})
+    assert session.auto_mode(off) is False
+    assert session.auto_mode(off, {"extra": {"auto_mode": True}}) is True              # a project's own choice wins
+    assert session.auto_mode(on, {"extra": {"auto_mode": False}}) is False
+    from shipops import cloudinit
+    assert cloudinit.claude_settings_file()["skipDangerousModePermissionPrompt"] is True
+    assert "Bash(gh pr merge:*)" in cloudinit.claude_settings_file()["permissions"]["deny"]   # non-prompt safety stays
+
+
+def test_a_projects_own_base_size_is_applied_before_load_comes():
+    from shipops import cli, config, controller
+    s = config.Settings(raw={"vm": {"base_sizes": {"formly": "l"}}})
+    base, top, ceil = cli._base_ceiling(s, "l", "formly")
+    assert (base["vcpu"], base["memory_gib"], ceil) == (16, 32, "l")
+    assert cli._base_ceiling(s, "l", "other")[0]["vcpu"] == 4                 # everyone else: the shared base (s)
+    assert cli._base_ceiling(s, "m", "formly")[2] == "l"                      # its own base above its size lifts the ceiling
+    idle = controller.Probe(load=0.05, agent="claude", cpus=4, mem_pct=11)
+    vm = controller.VmState("formly", "ON", 4, 8, 16, 32, last_activity=0, probe=idle, pinned=True)
+    assert controller.decide_tick(vm, 1000, controller.Policy()) == ["scale-up"]      # idle, but pinned: grown now
+    vm.pinned = False
+    assert controller.decide_tick(vm, 1000, controller.Policy()) == []               # unpinned: waits for load
+    big = controller.VmState("formly", "ON", 16, 32, 16, 32, last_activity=0, probe=None, pinned=True)
+    assert controller.decide_nightly(big, 10 * 86400 / 10 + 7 * 3600, controller.Policy()) == []   # not shrunk at night
+
+
+def test_a_projects_own_base_can_grow_its_disk():
+    from shipops import cli, config
+    s = config.Settings(raw={"vm": {"base_sizes": {"formly": {"size": "l", "disk_gib": 160}, "x": "m"}}})
+    assert cli.pinned_base(s, "formly") == "l" and cli.pinned_disk(s, "formly") == 160
+    assert cli.pinned_base(s, "x") == "m" and cli.pinned_disk(s, "x") is None
+
+
+def test_start_from_off_sizes_the_vm_first(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from shipops import cli, config, registry
+    calls = []
+
+    class C:
+        def get_vm(self, ext):
+            return ({"powerState": "OFF", "numSockets": 4, "numCoresPerSocket": 1, "memorySizeBytes": 8 * 2**30}, "e")
+
+        def resize(self, ext, vcpu=None, memory_gib=None):
+            calls.append(("resize", vcpu, memory_gib))
+
+        def power(self, ext, what):
+            calls.append(("power", what))
+    monkeypatch.setattr(cli, "prism", lambda s: C())
+    reg = registry.Registry(tmp_path / "r.db")
+    reg.create("formly", owner="personal", size="l", vm_ext_id="v1", extra={"resize_pending": {"vcpu": 16}})
+    s = config.Settings(raw={"vm": {"base_sizes": {"formly": "l"}}})
+    cli.cmd_power(SimpleNamespace(name="formly", cmd="start"), s, reg)
+    assert calls == [("resize", 16, 32), ("power", "power-on")]                # sized while off, then on
+    assert not reg.get("formly")["extra"].get("resize_pending")
+
+
+def test_a_refused_resize_is_tried_again_after_an_hour():
+    from shipops import cli
+    assert cli._resize_waits({"at": 1000}, 1000 + 60) and not cli._resize_waits({"at": 1000}, 1000 + cli.RESIZE_RETRY_S + 1)
+    assert not cli._resize_waits(None, 5)
+
+
+def test_guest_tools_cdrom_in_spec_and_image_flag():
+    from shipops import image, nutanix
+    req = dict(name="v", cluster_ext_id="c", subnet_ext_id="s", storage_container_ext_id="sc", image_ext_id="img",
+               vcpu=2, memory_gib=4, disk_gib=40, user_data="#cloud-config\n")
+    assert "cdRoms" not in nutanix.build_vm_spec(nutanix.VmRequest(**req))
+    cd = nutanix.build_vm_spec(nutanix.VmRequest(**req, cdrom=True))["cdRoms"][0]["diskAddress"]
+    assert cd["busType"] == "IDE" and cd["index"] == 0
+    assert image.has_ngt({"detail": '{"ngt": "ok"}'}) and image.has_ngt({"detail": {"ngt": "ok"}})
+    assert not image.has_ngt({"detail": '{"ngt": "failed"}'}) and not image.has_ngt(None) and not image.has_ngt({"detail": "x"})
+    assert image.ngt_result("... NGT-OK") == "ok" and image.ngt_result("NGT-NO-ISO") == "no-iso"
+    assert image.ngt_result("NGT-FAIL rc=1") == "failed"
+
+
+def test_guest_tools_insert_and_cdrom_fallback():
+    from shipops import cli, nutanix
+
+    class C:
+        vmm, calls = "v4.0", []
+
+        def request(self, method, path, body=None, etag=None, params=None):
+            self.calls.append((method, path, body, etag))
+            return ({"data": {"isEnabled": False}}, {"ETag": "e1"}) if method == "GET" else ({"data": {"extId": "t"}}, {})
+
+        def wait_task(self, body):
+            return {}
+
+        guest_tools = nutanix.PrismClient.guest_tools
+    c = C()
+    nutanix.PrismClient.insert_guest_tools(c, "vm1", config_only=True)
+    m, path, body, etag = c.calls[-1]
+    assert m == "POST" and path.endswith("/vms/vm1/guest-tools/$actions/insert-iso") and etag == "e1"
+    assert body["isConfigOnly"] is True
+
+    class Create:
+        def __init__(self):
+            self.specs = []
+
+        def create_vm(self, spec):
+            self.specs.append(spec)
+            if "cdRoms" in spec:
+                raise nutanix.NutanixError("no CD-ROM for you")
+            return "vm-2"
+    cr = Create()
+    assert cli.create_vm_cdrom(cr, {"name": "x", "cdRoms": [{}]}) == "vm-2" and "cdRoms" not in cr.specs[-1]
+
+    class Refuse:
+        def insert_guest_tools(self, vm, config_only=False):
+            raise nutanix.NutanixError("VMM-1 no")
+    assert cli.give_guest_tools(Refuse(), "v", True).startswith("refused")

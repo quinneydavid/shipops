@@ -39,6 +39,19 @@ def rescue(settings: config.Settings, name: str, value: str) -> str:
     return f"file:{f}"
 
 
+def ref(settings: config.Settings, name: str) -> str:
+    """The reference put(name) returns (vault:<path>#KEY or file:<dir>/<KEY>), without writing anything."""
+    store = settings.get("secrets.store")
+    if not store or ":" not in store:
+        raise config.ConfigError("secrets.store is not set (vault:<mount>/<path> or file:<folder>)")
+    kind, _, where = store.partition(":")
+    if kind == "file":
+        return f"file:{Path(os.path.expanduser(where)) / _key(name)}"
+    if kind == "vault":
+        return f"vault:{where}#{_key(name)}"
+    raise config.ConfigError(f"secrets.store: unknown kind {kind} (vault or file)")
+
+
 def put(settings: config.Settings, name: str, value: str) -> str:
     store = settings.get("secrets.store")
     if not store or ":" not in store:

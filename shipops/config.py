@@ -119,6 +119,20 @@ def load(path: str | None = None) -> Settings:
     raise ConfigError("no shipops.yaml found (set SHIPOPS_CONFIG or create ~/.config/shipops/shipops.yaml)")
 
 
+def stamp() -> tuple:
+    """Changes when a file that `load()` reads is written, added or removed. Take it before the read."""
+    out = []
+    for main in (Path(p) for p in DEFAULT_PATHS if p):
+        d = overlay_dir(main)
+        for f in [main, *(sorted(d.glob("*.yaml")) if d.is_dir() else [])]:
+            try:
+                st = f.stat()
+            except OSError:
+                continue
+            out.append((str(f), st.st_ino, st.st_mtime_ns, st.st_size))
+    return tuple(out)
+
+
 def write_overlay(settings: Settings, name: str, data: dict) -> Path:
     """Merge `data` into shipops.d/<name>.yaml (created 0600). For setup results only: references, never values."""
     d = overlay_dir(settings.path)
@@ -164,10 +178,22 @@ def own_vault_paths(settings: Settings | None) -> tuple[str, ...]:
     return tuple(paths)
 
 
+def secrets_path(path: str, settings: Settings | None) -> bool:
+    """A path under Settings needs.secrets.allowed ({project} = any one segment): ShipOps reads it with its own
+    AppRole to copy it to a project VM (needs.secrets), after the owner approved that."""
+    import re as _re
+    for p in (settings.get("needs.secrets.allowed") if settings else None) or []:
+        pat = _re.escape(str(p).rstrip("/")).replace(_re.escape("{project}"), "[^/]+")
+        if _re.fullmatch(pat + "(/.*)?", path):
+            return True
+    return False
+
+
 def _own_approle_token(path: str, addr: str, settings: Settings | None) -> str | None:
     """For ShipOps' own paths, log in with the shipops AppRole (vault.shipops_role_id / _secret_id refs); the
     token is cached for this process. Other paths keep vault.token_file."""
-    if not settings or path not in own_vault_paths(settings) or not settings.get("vault.shipops_role_id"):
+    if not settings or not settings.get("vault.shipops_role_id") or \
+            (path not in own_vault_paths(settings) and not secrets_path(path, settings)):
         return None
     if addr not in _approle_tokens:
         from .vault import KV

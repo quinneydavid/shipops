@@ -49,7 +49,7 @@ GROW_ROOT = ("set -e; src=$(findmnt -no SOURCE /); disk=/dev/$(lsblk -no PKNAME 
 class Step:
     name: str
     what: str
-    how: str = "auto"                 # auto | downtime | manual | done
+    how: str = "auto"                 # auto | downtime | approve | manual | done  (approve: the owner says yes once)
     run: Callable[[], Any] | None = None
     note: str = ""
 
@@ -319,7 +319,7 @@ def plan_steps(settings, reg, project: dict, wanted: list[needsmod.Item], client
 
 def _request_step(reg, name: str, step: str, what: str, kind: str, why: str, change: str = "", for_whom: str = "operator",
                   key: str = "") -> Step:
-    open_ = [r for r in reg.requests(name, ("open", "taken")) if r.get("key") == key] if key else []
+    open_ = [r for r in reg.requests(name, ("open", "taken", "waiting-owner")) if r.get("key") == key] if key else []
     done = [r for r in reg.requests(name, ("done",)) if r.get("key") == key] if key else []
     if done:
         return Step(step, f"{what} (request #{done[0]['id']} done)", "done")
@@ -412,7 +412,7 @@ def extended_steps(settings, reg, project: dict, wanted: list[needsmod.Item], gh
             def _make(svc=svc, it=it):
                 line = integrations.PROVIDERS[svc["provider"]](settings, svc, integrations.params(it))
                 reg.audit("apply", "integration", name, service=it.get("service"), result=line[:300])
-                for r in reg.requests(name, ("open", "taken")):       # a request filed before the provider existed
+                for r in reg.requests(name, ("open", "taken", "waiting-owner")):       # a request filed before the provider existed
                     if r.get("key") == f"needs:integration:{it.key}":
                         reg.request_set(r["id"], "done", note=f"made by ShipOps ({svc['provider']}): {line[:200]}", by="shipops")
                 return line
@@ -424,7 +424,43 @@ def extended_steps(settings, reg, project: dict, wanted: list[needsmod.Item], gh
                                    for_whom=svc.get("for", "operator"), key=f"needs:integration:{it.key}"))
     for r in (i for i in wanted if i.kind == "request"):
         steps.append(_request_step(reg, name, "request", r.get("text"), "other", why, for_whom="owner", key=f"needs:request:{r.key}"))
+    steps += secrets_steps(settings, reg, project, [i for i in wanted if i.kind == "secrets"])
     return steps
+
+
+def secrets_steps(settings, reg, project: dict, items: list, ssh: Callable | None = None) -> list[Step]:
+    """needs.secrets: a new set of Vault references waits for the owner's yes (approve); an approved set is
+    re-delivered when a value changes in Vault. Gone from project.yaml = the file is removed."""
+    from . import session, vmsecrets
+    ssh = ssh or session.ssh
+    name, x = project["name"], project.get("extra") or {}
+    have = x.get("secrets_given") or {}
+    if not items:
+        if have:
+            def _rm():
+                vmsecrets.remove(ssh, name)
+                reg.update(name, extra={"secrets_given": {}})
+                reg.audit("apply", "secrets-removed", name)
+            return [Step("secrets", f"remove {vmsecrets.ENV_FILE} (no secrets declared any more)", "auto", _rm)]
+        return []
+    entries = items[0].get("entries")
+    rid, names = items[0].key, ", ".join(f"{e['as']} ({e['vault']})" for e in entries)
+
+    def _give():
+        vals = vmsecrets.read(entries, settings.secret)
+        vmsecrets.deliver(ssh, name, vals)
+        reg.update(name, extra={"secrets_given": {"refs": rid, "values": vmsecrets.values_id(vals), "names": [e["as"] for e in entries]}})
+        reg.audit("apply", "secrets-given", name, names=[e["as"] for e in entries], refs=rid)
+    if have.get("refs") != rid:
+        return [Step("secrets", f"copy from Vault to {name}'s VM ({vmsecrets.ENV_FILE}): {names}", "approve", _give,
+                     note="a secret on the VM: the agent there can use it; approve on the dashboard")]
+    try:
+        current = vmsecrets.values_id(vmsecrets.read(entries, settings.secret))
+    except Exception as exc:  # noqa: BLE001 - Vault unreachable: keep what the VM has
+        return [Step("secrets", f"secrets on the VM: {names}", "done", note=f"Vault not readable now: {str(exc)[:80]}")]
+    if current != have.get("values"):
+        return [Step("secrets", f"update {vmsecrets.ENV_FILE} (a value changed in Vault): {names}", "auto", _give)]
+    return [Step("secrets", f"secrets on the VM: {names}", "done")]
 
 
 def service_steps(settings, reg, project: dict, prov: dict, why: str, ssh: Callable | None = None) -> list[Step]:
@@ -534,22 +570,35 @@ def open_file_pr(gh, repo: str, project: str, topic: str, files: dict[str, str],
     return {"repo": repo, "number": pr.get("number"), "pr": pr.get("html_url"), "branch": branch}
 
 
-def run(steps: list[Step], yes: bool, allow_downtime: bool, out: Callable[[str], None] = print) -> int:
+def pending_of(steps: list[Step], applied: set[str] | None = None) -> list[dict]:
+    """What still waits on someone: downtime and manual steps not applied (the overview's 'waiting on the owner')."""
+    return [{"name": s.name, "what": s.what, "how": s.how, "note": s.note} for s in steps
+            if s.how in ("downtime", "approve", "manual") and s.name not in (applied or set())]
+
+
+def run(steps: list[Step], yes: bool, allow_downtime: bool, out: Callable[[str], None] = print,
+        reg=None, project: str | None = None) -> int:
+    """Run the steps. With reg + project (a real apply), what still waits is written back at once, so the overview
+    does not list applied steps as waiting until the next tick."""
     rc = 0
+    applied: set[str] = set()
     for s in steps:
-        tag = {"auto": "AUTO", "downtime": "OK? ", "manual": "TODO", "done": "done", "request": "REQ "}[s.how]
+        tag = {"auto": "AUTO", "downtime": "OK? ", "approve": "OK? ", "manual": "TODO", "done": "done", "request": "REQ "}[s.how]
         out(f"  [{tag}] {s.name:14} {s.what}" + (f"   - {s.note}" if s.note else ""))
         if not yes or s.how in ("done", "manual"):
             continue
-        if s.how == "downtime" and not allow_downtime:
+        if s.how in ("downtime", "approve") and not allow_downtime:
             continue
         if s.run:
             try:
                 s.run()
+                applied.add(s.name)
                 out(f"         {s.name}: applied")
             except Exception as exc:  # noqa: BLE001 - the rest still runs; shown
                 out(f"         {s.name}: FAILED {str(exc)[:160]}")
                 rc = 1
+    if yes and reg is not None and project:
+        reg.update(project, extra={"needs_pending": pending_of(steps, applied), "needs_retry": True})  # the tick still re-plans
     return rc
 
 
@@ -585,6 +634,7 @@ def settings_fingerprint(settings) -> str:
 def needs_tick(settings, reg, gh_factory, client_factory, live: bool, out=print) -> None:
     """For every project with a repo: (1) a plan comment on each open PR whose head changed; (2) when main changed,
     run the automatic steps (live only) and keep downtime/manual steps for the dashboard."""
+    from . import tv
     gh_root = gh_factory()
     for p in reg.all():
         if p.get("state") == "retired" or not p.get("repo") or "/" not in p["repo"]:
@@ -614,7 +664,7 @@ def needs_tick(settings, reg, gh_factory, client_factory, live: bool, out=print)
                 if head == seen:
                     continue
                 try:
-                    wanted = needsmod.resolve(needsmod.from_repo(gh, repo, head), settings)
+                    wanted = needsmod.resolve(needsmod.from_repo(gh, repo, head), settings, name)
                     plan = needsmod.diff(needsmod.from_json(x.get("needs_made")), wanted)
                     lines, probs = plan.lines(), needsmod.shrink_problems(plan)
                 except needsmod.NeedsError as exc:
@@ -632,9 +682,19 @@ def needs_tick(settings, reg, gh_factory, client_factory, live: bool, out=print)
             conf = settings_fingerprint(settings)          # e.g. an integration provider set up after the merge
             if main == x.get("needs_main_seen") and not x.get("needs_retry") and conf == x.get("needs_settings_seen", conf):
                 continue
-            wanted = needsmod.resolve(needsmod.from_repo(gh, repo, main), settings)
+            document = needsmod.project_from_repo(gh, repo, main)
+            wanted = needsmod.resolve((document or {}).get("needs") or {}, settings, name)
+            # Only a default-branch observation may change the War Room. Keep
+            # the registry override intact when a declaration is removed.
+            observed = {"needs_main_seen": main}
+            # Some readers return None for both absent and unreadable files.
+            building = (document or {}).get("building")
+            if building in tv.ENUMS["building"]:
+                observed["declared_building"] = building
+            elif document is not None and x.get("declared_building") is not None:
+                observed["declared_building"] = None
             if not wanted:                                  # no needs declared: nothing to do
-                reg.update(name, extra={"needs_main_seen": main})
+                reg.update(name, extra=observed)
                 continue
             client = client_factory() if p.get("vm_ext_id") else None
             steps = plan_steps(settings, reg, reg.get(name), wanted, client=client, gh_factory=gh_factory)
@@ -647,8 +707,8 @@ def needs_tick(settings, reg, gh_factory, client_factory, live: bool, out=print)
                         except Exception as exc:  # noqa: BLE001 - recorded for the dashboard
                             failed += 1
                             reg.audit("apply", f"{s.name}-failed", name, error=str(exc)[:200])
-            pending = [{"name": s.name, "what": s.what, "how": s.how, "note": s.note} for s in steps if s.how in ("downtime", "manual")]
-            reg.update(name, extra={"needs_main_seen": main, "needs_pending": pending, "needs_retry": bool(failed),
+            pending = pending_of(steps)
+            reg.update(name, extra={**observed, "needs_pending": pending, "needs_retry": bool(failed),
                                     "needs_settings_seen": conf})
             if pending or failed:
                 out(f"needs     {name}: {len(pending)} waiting, {failed} failed")

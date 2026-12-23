@@ -29,11 +29,20 @@ STEWARD_ALLOW_DEFAULT = [
     "secrets", "image", "menu-data",
     # routine: nudge, wake, log in, fix labels, keep VM context and owner keys current, work requests
     "change", "reply", "start", "login", "session", "repair", "sync-context", "sync-keys",
-    "request-take", "request-note", "request-done", "request-reject",
-    # only on the owner's word (OWNER_WORD_CMDS) or as a dry run (no --yes / --apply)
-    "new", "retire", "stop", "adopt", "adopt-vm", "vm", "import", "apply", "dns", "publish",
+    "request-take", "request-note", "request-done", "request-reject", "request-pass", "request-wait",
+    "note", "notes", "note-rm",
+    # shared builders' Actions runners: status / logs at once, restart only with --yes on the owner's word
+    "builder",
+    # infra applies of merged PRs through the pinned Job: dry run at once, --yes on the owner's word
+    "infra",
+    # the launcher: status at once
+    "launcher",
+    # app builds: signing keys (dry run at once, --yes on the owner's word)
+    "apps",
+    # only on the owner's word (OWNER_WORD_CMDS) or as a dry run (no --yes / --apply); settings set --yes too
+    "settings", "repo", "new", "retire", "stop", "adopt", "adopt-vm", "vm", "import", "apply", "dns", "publish",
 ]
-OWNER_WORD_CMDS = {"new", "retire", "stop", "adopt", "adopt-vm", "vm", "publish"}
+OWNER_WORD_CMDS = {"repo", "new", "retire", "stop", "adopt", "adopt-vm", "vm", "publish"}
 WRITE_FLAGS = ("--yes", "--apply")
 NO_WORD_FLAGS = {"repair"}            # repair --yes only makes a label match the VM it describes
 PROMPT_WINDOW_S = 900
@@ -66,6 +75,15 @@ def _norm(text: str) -> str:
     return t[len("shipops "):] if t.startswith("shipops ") else t
 
 
+def _words(text: str) -> list[str] | None:
+    """Pure: the command as the shell splits it (quotes around a value don't matter), or None if it can't be split."""
+    import shlex
+    try:
+        return shlex.split(_norm(text))
+    except ValueError:
+        return None
+
+
 def owner_said(args: list[str], prompts: list[dict], now: float | None = None,
                window_s: int = PROMPT_WINDOW_S) -> bool:
     """Pure: did the owner send `run <this exact command>` (alone, recently)? prompts = [{"ts", "text"}]."""
@@ -75,7 +93,7 @@ def owner_said(args: list[str], prompts: list[dict], now: float | None = None,
         if now - p["ts"] > window_s:
             continue
         cmd = guard.owner_command(p["text"])
-        if cmd and cmd[0] == "run" and _norm(cmd[1]) == want:
+        if cmd and cmd[0] == "run" and (_norm(cmd[1]) == want or _words(cmd[1]) == [a for a in args if a]):
             return True
     return False
 

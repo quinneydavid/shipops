@@ -111,3 +111,8 @@ def test_run_as_switches_account_without_prompt():
     assert Host("opencode-host").remote_command("true") == "bash -lc true"
     with pytest.raises(HostError):
         Host("opencode-host", run_as="alex; rm -rf /")
+
+
+def test_opencode_auto_mode_allows_without_asking():
+    assert json.loads(oh.opencode_config("gt8", "u", ["a"], "a"))["permission"]["bash"] == "allow"
+    assert json.loads(oh.opencode_config("gt8", "u", ["a"], "a", auto=False))["permission"]["bash"] == "ask"

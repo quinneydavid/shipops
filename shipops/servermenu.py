@@ -207,6 +207,14 @@ while :; do
     echo "  or once, in ~/.ssh/config:      Host $self / ForwardAgent yes / AddKeysToAgent yes"
     read -r -p "Enter to go back " _ || plain; continue
   fi
+  st=""; for r in "${rows[@]}"; do IFS=$'\t' read -r n ip st _ <<<"$r"; [ "$n" = "$name" ] && break; done
+  if [ "$st" = off ]; then
+    read -r -p "$name is powered off (idle). Start it? [Y/n] " k || plain
+    case "$k" in n*|N*) continue ;; esac
+    shipops ops start "$name" || { read -r -p "Enter to go back " _ || plain; continue; }
+    echo "starting $name (about a minute)..."
+    for _ in $(seq 60); do timeout 1 bash -c "</dev/tcp/$ip/22" 2>/dev/null && break; sleep 2; done
+  fi
   ssh -t "$name" || { echo "could not open $name: \"Permission denied\" = your key is not on that VM; a timeout = firewall request pending or the VM is off"; read -r -p "Enter to go back " _ || plain; }
 done
 """

@@ -4,7 +4,8 @@
 # segment was produced. The pod renders the image's built-in demo War Room; it needs no access to your lab.
 #
 #   deploy/tv/gpucheck.sh --kubeconfig ~/.kube/config --image registry.example.com/shipops/shipops-tv:0.1.0 \
-#       [--node gpu-node-name] [--runtime-class nvidia] [--seconds 20] [--gl auto|vulkan|gl-egl] \
+#       [--node gpu-node-name] [--runtime-class nvidia] [--seconds 20] [--profile standard|native|relay] [--gl auto|vulkan|gl-egl] \
+#       [--capture auto|tab|screencast] \
 #       [--pull-secret-from namespace/secret] [--timeout 900] [--keep]
 #
 # Exit code 0 = PASS (GPU renderer + at least one segment), 1 = FAIL, 2 = could not run the check.
@@ -12,8 +13,8 @@
 # copied image pull secret, one pod. Deletes the namespace on exit unless --keep.
 set -euo pipefail
 
-KUBECONFIG_ARG="" IMAGE="" NODE="" RUNTIME_CLASS="nvidia" SECONDS_RUN=20 GL="auto" PULL_FROM="" TIMEOUT=900 KEEP=0
-usage() { sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+KUBECONFIG_ARG="" IMAGE="" NODE="" RUNTIME_CLASS="nvidia" SECONDS_RUN=20 PROFILE=standard GL="auto" CAPTURE="auto" PULL_FROM="" TIMEOUT=900 KEEP=0
+usage() { sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --kubeconfig) KUBECONFIG_ARG="$2"; shift 2 ;;
@@ -21,7 +22,9 @@ while [[ $# -gt 0 ]]; do
     --node) NODE="$2"; shift 2 ;;
     --runtime-class) RUNTIME_CLASS="$2"; shift 2 ;;
     --seconds) SECONDS_RUN="$2"; shift 2 ;;
+    --profile) PROFILE="$2"; shift 2 ;;
     --gl) GL="$2"; shift 2 ;;
+    --capture) CAPTURE="$2"; shift 2 ;;
     --pull-secret-from) PULL_FROM="$2"; shift 2 ;;
     --timeout) TIMEOUT="$2"; shift 2 ;;
     --keep) KEEP=1; shift ;;
@@ -32,7 +35,9 @@ done
 [[ -n "$KUBECONFIG_ARG" && -n "$IMAGE" ]] || usage
 [[ -f "$KUBECONFIG_ARG" ]] || { echo "kubeconfig not found: $KUBECONFIG_ARG" >&2; exit 2; }
 [[ "$SECONDS_RUN" =~ ^[0-9]+$ && "$TIMEOUT" =~ ^[0-9]+$ ]] || { echo "--seconds/--timeout must be numbers" >&2; exit 2; }
+[[ "$PROFILE" =~ ^(standard|native|relay)$ ]] || { echo "unknown TV profile" >&2; exit 2; }
 [[ "$GL" =~ ^(auto|vulkan|gl-egl)$ ]] || { echo "--gl must be auto, vulkan or gl-egl" >&2; exit 2; }
+[[ "$CAPTURE" =~ ^(auto|tab|screencast)$ ]] || { echo "--capture must be auto, tab or screencast" >&2; exit 2; }
 command -v kubectl >/dev/null || { echo "kubectl not found" >&2; exit 2; }
 
 k() { kubectl --kubeconfig "$KUBECONFIG_ARG" "$@"; }
@@ -100,7 +105,7 @@ $PULL_SPEC
   containers:
     - name: check
       image: "$IMAGE"
-      args: ["check", "--seconds", "$SECONDS_RUN", "--gl", "$GL"]
+      args: ["check", "--profile", "$PROFILE", "--seconds", "$SECONDS_RUN", "--gl", "$GL", "--capture", "$CAPTURE"]
       env:
         - {name: NVIDIA_DRIVER_CAPABILITIES, value: all}
       resources:
@@ -150,6 +155,9 @@ r = json.load(sys.stdin)
 print("renderer   %s  %s" % (r.get("renderer"), "(GPU)" if r.get("gpu") else "(SOFTWARE)"))
 print("gl mode    %s" % r.get("gl"))
 print("fps        page %s while encoding (%s idle), capture %s" % (r.get("page_fps"), r.get("page_fps_idle"), r.get("capture_fps")))
+print("pictures   by %s %s" % (r.get("capture"), r.get("capture_reason") or ""))
+print("video      %s new pictures/s, %s%% repeats" % (r.get("fresh_fps"), r.get("repeat_pct")))
+print("canvas     %s x %s, peak triangles %s" % (r.get("canvas_width"), r.get("canvas_height"), r.get("peak_triangles")))
 print("encoder    %s, %s" % (r.get("encoder"), r.get("ffmpeg")))
 print("segments   %s written, first %s bytes" % (r.get("segments"), r.get("segment_bytes")))
 print("result     %s" % ("PASS" if r.get("ok") else "FAIL"))
