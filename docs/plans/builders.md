@@ -53,8 +53,11 @@ ShipOps starts the command detached and checks the log on every tick (5 minutes)
 
 - apple: `nohup sh -c` in the builder user's home. Signing that needs the login keychain is the script's job, for
   example a launchd job in the user's GUI session.
-- windows: `Invoke-CimMethod Win32_Process Create`, because a process started from an OpenSSH session is killed when
-  the session closes.
+- windows: a one-off scheduled task in the builder user's desktop session (`schtasks /create /it`, then `/run`; the
+  job deletes the task when it starts). A process started from an OpenSSH session is killed when the session closes,
+  and WMI (`Win32_Process Create`) refuses a non-admin who logged in over SSH. The builder user must be logged in at
+  the console (autologon), as on the Mac: the job runs in that desktop, so it can open app windows. If nobody is
+  logged in, the job fails at once with "the builder user is not logged in at the console".
 
 ### Build targets (project.yaml)
 

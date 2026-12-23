@@ -7,7 +7,7 @@ size is its CEILING. It grows one step at a time (s -> m -> l, never past the ce
 is working and the VM is short of CPU or memory for two ticks in a row.
   tick (every ~5 min):   live (hot-add): back to base when an agent starts on a warm VM; one step up under pressure
   nightly (03:00 local): shrink idle VMs to the floor (power cycle; also takes pending reboots)
-                         power off VMs idle for `cold_days`
+                         power off VMs idle for `cold_days` that serve nothing (keep_on); the next change starts them
                          optional morning pre-warm handled by `morning` (to the base size, not the ceiling)
   hourly:                login health + reachability (recorded for the dashboard)
 """
@@ -24,30 +24,44 @@ import json, os, sys, time, glob, datetime
 root, name = sys.argv[1], sys.argv[2]
 seen, total, today = set(), 0, 0
 day = time.strftime("%Y-%m-%d")
-for f in glob.glob(os.path.join(root, name, "*.jsonl")):     # name = the session-folder pattern for this project
-    for line in open(f, errors="replace"):
-        try:
-            d = json.loads(line)
-        except ValueError:
-            continue
-        m = d.get("message")
-        u = m.get("usage") if isinstance(m, dict) else None
-        if not u:
-            continue
-        key = (m.get("id"), d.get("requestId"))
-        if key in seen:
-            continue
-        seen.add(key)
-        n = sum(int(u.get(k) or 0) for k in ("input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"))
-        total += n
-        ts = d.get("timestamp") or ""
-        try:
-            local = datetime.datetime.fromisoformat(ts.replace("Z", "+00:00")).astimezone().strftime("%Y-%m-%d")
-        except ValueError:
-            local = ""
-        if local == day:
-            today += n
-print(total, today)
+keys = ("input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
+dated = True
+for f in glob.iglob(os.path.join(root, name, "*.jsonl")):
+    with open(f, errors="replace") as stream:
+        for line in stream:
+            try:
+                d = json.loads(line)
+            except (ValueError, RecursionError):
+                continue
+            if not isinstance(d, dict) or d.get("type") != "assistant":
+                continue
+            m = d.get("message")
+            u = m.get("usage") if isinstance(m, dict) else None
+            if not isinstance(u, dict):
+                continue
+            key = (m.get("id"), d.get("requestId"))
+            if not any(key) or not all(v is None or isinstance(v, str) for v in key) or key in seen:
+                continue
+            values = [u[k] for k in keys if u.get(k) is not None]
+            if not values:
+                continue
+            if any(type(v) is not int or v < 0 for v in values):
+                # A partial sum would turn later corrections into apparent spend.
+                print("null null")
+                sys.exit()
+            seen.add(key)
+            n = sum(values)
+            total += n
+            try:
+                stamp = datetime.datetime.fromisoformat(d["timestamp"].replace("Z", "+00:00"))
+                if stamp.astimezone().strftime("%Y-%m-%d") == day:
+                    today += n
+            except (KeyError, AttributeError, ValueError, OverflowError, OSError):
+                if n:
+                    dated = False
+# An empty transcript or a session with only user messages has no meter reading.
+# A real all-zero usage object is a valid sample.
+print(total if seen else "null", today if seen and dated else "null")
 """
 TOKENS_B64 = __import__("base64").b64encode(TOKENS_PY.encode()).decode()
 
@@ -91,13 +105,15 @@ nc=$(nproc)
 mu=$(awk '/MemTotal/{{t=$2}}/MemAvailable/{{a=$2}}END{{printf "%d", (t-a)*100/t}}' /proc/meminfo)
 sa=$(pgrep -c -x 'claude|opencode' 2>/dev/null); sa=${{sa:-0}}   # -x: process name (-f matched this probe)
 wt=$(grep -lx waiting "$HOME"/.shipops/agents/* 2>/dev/null | wc -l)   # sessions whose turn is over (hooks)
-ct=$(git -C "$p" rev-list --all --count --since=midnight 2>/dev/null); ct=${{ct:-0}}   # VM clock = owner's timezone
-read -r tk tt <<<"$(echo {tokens_b64} | base64 -d | python3 - "$HOME/.claude/projects" '{token_glob}' 2>/dev/null)"; tk=${{tk:-0}}; tt=${{tt:-0}}
+ct=$(git -C "$p" rev-list --all --count --since=midnight 2>/dev/null); ct=${{ct:-null}}   # VM clock = owner's timezone
+read -r tk tt <<<"$(echo {tokens_b64} | base64 -d | python3 - "$HOME/.claude/projects" '{token_glob}' 2>/dev/null)"; tk=${{tk:-null}}; tt=${{tt:-null}}
+quota=$(/usr/local/bin/shipops-quota --read 2>/dev/null); [ -n "$quota" ] || quota='{{}}'
 la2=$(stat -c %Y "$p/.git/index" 2>/dev/null || echo 0)
+dk=$(timeout 5 docker ps -q 2>/dev/null | wc -l)   # running containers: something may be served from here
 vb=$(echo {vm_builds_b64} | base64 -d | python3 - "$p" 2>/dev/null); [ -n "$vb" ] || vb='{{}}'
 au=$("$(command -v claude || echo "$HOME/.local/bin/claude")" auth status --json 2>/dev/null | tr -d '\n'); [ -n "$au" ] || au='{{}}'
-printf '{{"load":%s,"cpus":%s,"mem_pct":%s,"agents":%s,"waiting":%s,"clients":%s,"agent":"%s","reboot":%s,"last_commit":%s,"last_index":%s,"commits_today":%s,"tokens":%s,"tokens_today":%s,"auth":%s,"vm_builds":%s}}\n' \
-  "$la" "$nc" "$mu" "$sa" "$wt" "$cl" "$ag" "$rb" "$lc" "$la2" "$ct" "$tk" "$tt" "$au" "$vb"
+printf '{{"load":%s,"cpus":%s,"mem_pct":%s,"agents":%s,"waiting":%s,"clients":%s,"agent":"%s","reboot":%s,"last_commit":%s,"last_index":%s,"containers":%s,"commits_today":%s,"tokens":%s,"tokens_today":%s,"auth":%s,"vm_builds":%s,"quota":%s}}\n' \
+  "$la" "$nc" "$mu" "$sa" "$wt" "$cl" "$ag" "$rb" "$lc" "$la2" "$dk" "$ct" "$tk" "$tt" "$au" "$vb" "$quota"
 """
 
 
@@ -109,6 +125,7 @@ class Probe:
     reboot: bool = False
     last_commit: float = 0.0
     last_index: float = 0.0
+    containers: int = 0         # running docker containers
     auth: dict = field(default_factory=dict)
     cpus: int = 1
     mem_pct: int = 0
@@ -117,6 +134,11 @@ class Probe:
     commits_today: int = 0
     tokens: int = 0
     tokens_today: int = 0
+    quota: dict = field(default_factory=dict)
+    measured: bool = False
+    has_tokens: bool = False
+    has_today: bool = False
+    has_commits: bool = False
     vm_builds: dict = field(default_factory=dict)   # adopted VMs: release tags + dist/ entries
 
     @property
@@ -147,14 +169,40 @@ def parse_probe(raw: str) -> Probe:
         d = json.loads(raw.strip().splitlines()[-1])
     except (json.JSONDecodeError, IndexError):
         return Probe()
-    return Probe(load=float(d.get("load") or 0), clients=int(d.get("clients") or 0), agent=str(d.get("agent") or ""),
+    if not isinstance(d, dict):
+        return Probe()
+
+    def token_count(key):
+        value = d.get(key)
+        return value if type(value) is int and 0 <= value < 2**53 else None
+
+    tokens, today = token_count("tokens"), token_count("tokens_today")
+    return Probe(measured=type(d.get("load")) in (float, int), has_tokens=tokens is not None,
+                 has_today=today is not None, has_commits=type(d.get("commits_today")) is int,
+                 quota=d.get("quota") if isinstance(d.get("quota"), dict) else {}, load=float(d.get("load") or 0), clients=int(d.get("clients") or 0), agent=str(d.get("agent") or ""),
                  reboot=bool(d.get("reboot")), last_commit=float(d.get("last_commit") or 0),
-                 last_index=float(d.get("last_index") or 0), auth=d.get("auth") or {},
+                 last_index=float(d.get("last_index") or 0), containers=int(d.get("containers") or 0), auth=d.get("auth") or {},
                  cpus=int(d.get("cpus") or 1), mem_pct=int(d.get("mem_pct") or 0), agents=int(d.get("agents") or 0),
                  waiting=min(int(d.get("waiting") or 0), int(d.get("agents") or 0)),   # crashed sessions leave files
-                 commits_today=int(d.get("commits_today") or 0), tokens=int(d.get("tokens") or 0),
-                 tokens_today=int(d.get("tokens_today") or 0),
+                 commits_today=int(d.get("commits_today") or 0), tokens=tokens or 0,
+                 tokens_today=today or 0,
                  vm_builds=d.get("vm_builds") if isinstance(d.get("vm_builds"), dict) else {})
+
+
+def telemetry(probe, previous, now):
+    """Keep the probe timestamp distinct from unrelated registry updates."""
+    if not probe or not probe.measured:
+        return {"probe_ok": False}
+    out = {"probe_ok": True, "probe_at": now, "busyness": probe.busyness, "load": probe.load, "cpus": probe.cpus,
+           "mem_pct": probe.mem_pct, "agents": probe.agents, "agents_waiting": probe.waiting,
+           "commits_today": probe.commits_today if probe.has_commits else None, "quota": probe.quota,
+           "tokens": probe.tokens if probe.has_tokens else None, "tokens_today": probe.tokens_today if probe.has_today else None,
+           "tokens_per_minute": None}
+    before = previous.get("tokens")
+    elapsed = now - (previous.get("probe_at") or 0)
+    if previous.get("probe_ok") is not False and probe.has_tokens and type(before) is int and probe.tokens >= before and 0 < elapsed <= 900:
+        out["tokens_per_minute"] = round(60 * (probe.tokens - before) / elapsed)
+    return out
 
 
 @dataclass
@@ -170,6 +218,8 @@ class VmState:
     serving: bool = False       # the app runs on this VM for real (needs.runtime: vm): never stopped or shrunk when idle
     pressure_ticks: int = 0     # consecutive ticks (before this one) that saw the VM short of CPU or memory
     can_grow: bool = False      # a bigger size under the ceiling exists
+    keep_on: bool = False       # others use something on this VM (serves()): may shrink when idle, never powered off
+    pinned: bool = False        # its own base size (vm.base_sizes): brought up to it while ON, busy or not
 
 
 @dataclass
@@ -177,7 +227,7 @@ class Policy:
     floor_vcpu: int = 1
     floor_memory_gib: int = 2
     idle_hours_for_warm: float = 6
-    cold_days: float = 14
+    cold_days: float = 3
     busy_load: float = 0.8      # load average that counts as "agent working"
     pressure_load_per_cpu: float = 0.85   # load per vCPU that counts as short of CPU
     pressure_mem_pct: int = 85            # memory use that counts as short of memory
@@ -188,10 +238,22 @@ def is_busy(p: Probe | None, policy: Policy) -> bool:
     return bool(p) and (p.clients > 0 or (p.agent_running and p.load >= policy.busy_load))
 
 
+def worked(p: Probe | None, previous: dict, policy: Policy) -> bool:
+    """Pure: someone worked on the VM since the last look: it is busy, or its agents used tokens (a quiet agent that
+    waits for the model has almost no load)."""
+    before = previous.get("tokens")
+    return is_busy(p, policy) or bool(p and p.has_tokens and type(before) is int and p.tokens > before)
+
+
+def serves(extra: dict) -> bool:
+    """Pure: other people or projects use something on this VM (a route or tile to it, a service it offers)."""
+    return bool(extra.get("serving") or extra.get("routes") or extra.get("provides"))
+
+
 def activity_time(vm: VmState, now: float, policy: Policy) -> float:
     t = vm.last_activity
     if vm.probe:
-        t = max(t, vm.probe.last_commit, vm.probe.last_index)
+        t = max(t, vm.probe.last_commit)     # not the git index: a plain `git status` touches it
         if is_busy(vm.probe, policy):
             t = now
     return t
@@ -208,7 +270,11 @@ def decide_tick(vm: VmState, now: float, policy: Policy) -> list[str]:
     """Live scale-up only. Never shrinks (that needs a power cycle and waits for the night).
     scale-up = back to the base size (full_*) when an agent works on a smaller (warm) VM;
     grow     = one size step up (under the ceiling) after `pressure_ticks` ticks in a row short of CPU or memory."""
-    if vm.power != "ON" or not is_busy(vm.probe, policy):
+    if vm.power != "ON":
+        return []
+    if vm.pinned and (vm.vcpu < vm.full_vcpu or vm.memory_gib < vm.full_memory_gib):
+        return ["scale-up"]            # a pinned base is wanted before the load comes (a build that needs it all)
+    if not is_busy(vm.probe, policy):
         return []
     if vm.vcpu < vm.full_vcpu or vm.memory_gib < vm.full_memory_gib:
         return ["scale-up"]
@@ -248,11 +314,12 @@ def decide_nightly(vm: VmState, now: float, policy: Policy) -> list[str]:
         return []
     if vm.serving:                     # the project VM is the app's home: only take a pending reboot at night
         return ["reboot"] if vm.probe and vm.probe.reboot else []
-    if idle_s >= policy.cold_days * 86400:
+    # Off only when we could look at it: an unreachable VM may be running something we cannot see.
+    if idle_s >= policy.cold_days * 86400 and vm.probe and not vm.keep_on and not vm.probe.containers:
         return ["power-off"]
     if idle_s >= policy.idle_hours_for_warm * 3600:
-        if vm.vcpu > policy.floor_vcpu or vm.memory_gib > policy.floor_memory_gib:
-            return ["shrink"]          # shrink = shutdown, resize to floor, start (pending reboot taken too)
+        if (vm.vcpu > policy.floor_vcpu or vm.memory_gib > policy.floor_memory_gib) and not vm.pinned:
+            return ["shrink"]          # (a pinned VM keeps its size: the next tick would only grow it back)          # shrink = shutdown, resize to floor, start (pending reboot taken too)
         if vm.probe and vm.probe.reboot:
             return ["reboot"]
     return []

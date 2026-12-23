@@ -1,5 +1,6 @@
 import io
 import json
+import re
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 
@@ -7,13 +8,13 @@ from shipops import config, tv
 
 GT8 = {"name": "gt8", "owner": "personal", "stage": "PR open", "percent": 70, "load": 6.1, "agents": 6,
        "tokens": 410000, "idea": "secret plan", "repo": "org/gt8", "session_url": "https://x"}
-WORK = {"name": "wheel-forge", "owner": "nutanix", "stage": "Building", "load": 9.4, "idea": "internal thing", "discreet": True}
+WORK = {"name": "wheel-forge", "owner": "nutanix", "stage": "Building", "load": 9.4, "idea": "internal thing"}
 
 
 def test_sanitize_whitelist_and_work_projects():
     s = tv.sanitize(GT8)
     assert s["tokens"] == "410K" and "idea" not in s and "repo" not in s and "session_url" not in s
-    assert tv.sanitize(WORK) == {"name": "wheel-forge", "owner": "nutanix", "stage": "Building"}  # no load number, no idea
+    assert tv.sanitize(WORK) == {"name": "wheel-forge", "owner": "nutanix", "stage": "Building", "load": 9.4}
 
 
 def test_validate_grounding():
@@ -115,8 +116,8 @@ class _Resp:
     def __exit__(self, *a):
         return False
 
-    def read(self):
-        return self.data
+    def read(self, limit=None):
+        return self.data[:limit]
 
 
 def _voice_settings(**tv_extra):
@@ -128,7 +129,7 @@ def _voice_settings(**tv_extra):
 def test_speakable_reads_names_as_words_and_spells_acronyms():
     from shipops import tv
     assert tv.speakable("SHIPOPS opens a PR, 1.2M tokens!") == "shipops opens a P.R., 1.2 million tokens!"
-    assert tv.speakable("CI fails at SG-MILES-ADVISOR, load on the CPU") == "C.I. fails at sg-miles-advisor, load on the C.P.U."
+    assert tv.speakable("CI fails at MILES-PLANNER, load on the CPU") == "C.I. fails at miles-planner, load on the C.P.U."
     assert tv.speakable("  two   spaces ") == "two spaces"
     assert tv.speakable("") is None and tv.speakable("x" * 241) is None and tv.speakable("a\x07b") is None
     assert tv.speakable(None) is None
@@ -164,10 +165,66 @@ def test_voice_is_off_or_silent_without_raising(monkeypatch):
     def boom(req, timeout):
         raise OSError("model not allowed for this key")
     v = tv.Voice(_voice_settings(voice={"rook": "am_adam"}), opener=boom)
-    assert v.speak("ROOK", "hello") is None and "model not allowed" in v.status()["last_error"]
+    assert v.speak("ROOK", "hello") is None and v.status()["last_error"] == "voice gateway unavailable"
     html = tv.Voice(_voice_settings(), opener=lambda req, timeout: _Resp(b"<html>"))
     assert html.speak("ROOK", "hello") is None and "WAV" in html.status()["last_error"]
     capped = tv.Voice(_voice_settings(), per_minute=2, opener=lambda req, timeout: _Resp(_wav()))
     assert capped.speak("ROOK", "a") and capped.speak("ROOK", "b") and capped.speak("ROOK", "c") is None
     assert capped.speak("ROOK", "a")                                    # cached lines still play
 
+
+
+def test_machine_voice_reads_only_the_reviewed_script(monkeypatch):
+    from shipops import settings_edit
+    from tools.render_radio import AUDIO, READERS
+
+    monkeypatch.setenv("TVK", "k")
+    calls = []
+
+    def speech(req, timeout):
+        calls.append(json.loads(req.data))
+        return _Resp(_wav())
+
+    lines = json.loads((AUDIO / "voices.json").read_text())["lines"]
+    engine = tv.Voice(_voice_settings(), opener=speech, per_minute=len(lines))
+    for key, (role, line) in lines.items():
+        assert (AUDIO / f"field-{key}.ogg").read_bytes().startswith(b"OggS")
+        assert engine.speak(role, line)
+        assert (calls[-1]["voice"], calls[-1]["speed"]) == READERS[role][:2]
+        assert (line in tv.machine_lines()) == (role == "MACHINE")
+    assert not engine.speak("machine", "read this unreviewed text")
+    assert not engine.speak("MACHINE", lines["rook"][1])
+    assert len(calls) == len(lines)
+    saved = settings_edit.section("tv", {"tv.voice.machine": "af_sarah"}, {})
+    assert saved["tv"]["voice"]["machine"] == "af_sarah"
+    other = tv.Voice(_voice_settings(voice={"machine": "af_sarah"}), opener=speech)
+    assert other.speak("machine", lines["empty"][1])
+    assert calls[-1]["voice"] == "af_sarah"
+    assert other.speak("vera", lines["vera"][1])
+    assert calls[-1]["voice"] == "bf_emma"
+
+
+def test_muttered_lines_are_reviewed_and_say_nothing_about_the_lab(monkeypatch):
+    from shipops import dashboard
+    from tools.render_radio import AUDIO
+
+    monkeypatch.setenv("TVK", "k")
+    lines = json.loads((AUDIO / "voices.json").read_text())["lines"]
+    muttered = [text for key, (_, text) in lines.items() if key.startswith("mutter")]
+    names = {str(p["name"]).lower() for p in (tv.project(dashboard.project_view(r)) for r in dashboard.DEMO)}
+    engine = tv.Voice(_voice_settings(), opener=lambda req, timeout: _Resp(_wav()), per_minute=len(muttered))
+    assert len(muttered) == 34
+    for text in muttered:
+        assert text in tv.machine_lines() and engine.speak("MACHINE", text)
+        assert not engine.speak("MACHINE", text + " Really.")
+        assert not re.search(r"\d|[{}]", text)
+        assert not names & set(re.findall(r"[a-z0-9-]+", text.lower()))
+
+
+def test_human_field_reports_stay_in_character():
+    for line in ("You're absolutely right.", "You’re absolutely right.", "Good catch!",
+                 "Great question.", "Would you like me to explain?", "As an AI, I can help.",
+                 "Let us delve into the queue.", "That gate is load bearing.", "Leveraging the reserve now.",
+                 "It's not a delay — it's a pause."):
+        assert tv.validate(line, "", set()) is None
+    assert tv.validate("The crew is waiting on the commander.", "", set())

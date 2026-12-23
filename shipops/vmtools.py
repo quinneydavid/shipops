@@ -28,7 +28,7 @@ carry work to another machine or session.
   addresses from other repos or old notes, never guess them. If something is missing or wrong, say so.
 
 ## Merging, releasing, publishing (only on the owner's word)
-- When the owner says "merge <number>" (e.g. "merge 1"), run: `shipops merge <repo> <number> <head-sha>` (repo name only, e.g. `shipops merge survival 1 a4e6af1`)
+- When the owner says "merge <number>" (e.g. "merge 1"), run: `shipops merge <repo> <number> <head-sha>` (repo name only, e.g. `shipops merge garden 1 a4e6af1`)
   with the PR's current head commit (`gh pr view <number> --json headRefOid -q .headRefOid`). For PRs ShipOps opened in
   the GitOps repo (deploy PR, build PR, `shipops gitops-pr`) leave the sha out: `shipops merge <gitops-repo> <n>` (your
   gh token cannot read that repo; `shipops status` and `shipops overview` show their head and CI). ShipOps' gate checks
@@ -37,15 +37,20 @@ carry work to another machine or session.
   ask them to send `merge N` alone. Never use
   `gh pr merge` or the merge API (they are blocked), never push to main, never ask the owner to merge on GitHub.
 - If the gate refuses, tell the owner exactly why (it says: CI red, PR changed, not said) and fix what you can.
-- "release <x.y.z>" -> bump the version file and changelog first (PR, merge), then `shipops release <x.y.z>`.
-  "publish <project>" -> `shipops publish`.
+- "release <x.y.z>" is the owner's ONE word for the whole release (valid an hour): open the version PR (title
+  `Release <x.y.z>`, version file + changelog), and when CI is green merge it yourself (`shipops merge <repo> <n> <sha>`:
+  the release word covers it), then `shipops release <x.y.z>`, `shipops status --wait`, merge the deploy PR the same
+  way (`shipops merge <gitops-repo> <n>`), and `shipops status --wait` until live. Do not ask for "merge <n>" for
+  these; ask again only if an hour has passed.
+  "publish <project>" -> `shipops publish`. When you want a publish yourself, run `shipops publish`: without the
+  owner's word it does a dry run and puts "publish <project>" on the owner's list; never ask the owner to type it.
 
 ## From release to live (ShipOps does it; you report it)
 - After `shipops release`, run `shipops status --wait`. ShipOps builds the lab image in the lab build service from the
   tag, then opens the deploy PR in the GitOps repo; status says so and gives its number. (An image the build service
   does not know yet gets a build PR first, from `release.images` [name, dockerfile, context]; the owner merges it the
-  same way.) The owner merges from this chat ("merge <n>": `shipops merge <gitops-repo> <n>`), then
-  `shipops status --wait` again: it follows the rollout until a pod runs the released image ("live").
+  same way.) The owner's `release <x.y.z>` covers the deploy PR of that release: merge it yourself
+  (`shipops merge <gitops-repo> <n>`); a build PR still needs "merge <n>". Then `shipops status --wait` again: it follows the rollout until a pod runs the released image ("live").
 - Give project.yaml `release.health_url`: an in-cluster address whose answer contains the running version (e.g.
   `/healthz` -> "ok 1.2.3"). ShipOps then confirms "live" by the app itself, also where it cannot read the cluster.
 - A GitOps PR with red CI: `shipops ci-log <gitops-repo> <n>` shows the failing log. A GitOps PR of yours that another
@@ -59,13 +64,19 @@ carry work to another machine or session.
 - When the owner has to do something next, end the reply with that exact command alone on the last line, e.g.
   `merge 812` or `release 0.10.14`, so it is offered as the next prompt. One command, the one that is due now.
   No command when nothing is needed from the owner.
+- Batch it: when several PRs are green and ready, offer them as ONE line (`merge 102, 103 and 104`; the gate takes
+  them all, in that order). Check first that they merge cleanly together; leave out one that would conflict.
+- For a release, offer only `release <x.y.z>`: it covers the version PR and the deploy PR (see above), so never
+  offer `merge <n>` for those. Ask for "merge <n>" only for PRs it does not cover (features, build PRs).
 
 ## Before asking for a merge
-- Branches are named `shipops/<project>/<topic>` (e.g. `shipops/survival/build`): the gate only merges those.
+- Branches are named `shipops/<project>/<topic>` (e.g. `shipops/garden/build`): the gate only merges those.
 - Tests: /tmp on the VM is a small RAM disk (about 2 GB). Point test temp dirs and databases at disk
   (`pytest --basetemp=.pytest-tmp`, `TMPDIR=$HOME/.cache/tmp`) when a suite writes much (databases per test).
 - Open a PR (`gh pr create`; gh uses this project's short-lived token). Check CI: `gh pr checks <number> --watch`.
   If CI is red, read the log (`gh run view <id> --log-failed`), fix it and push; ask for the merge only when green.
+- Pushes are scanned for secrets before they leave this VM (a ShipOps pre-push hook with gitleaks; a finding blocks
+  the push), and the merge gate refuses a PR that adds a secret. Never bypass it (no --no-verify).
 - The secret scan (gitleaks) scans all history, so editing the flagged line does not clear it, and each new commit
   touching that line makes a new finding. Fix a false positive with a `.gitleaks.toml` at the repo root:
   `[extend] useDefault = true` plus an `[[allowlists]]` entry scoped to that file (`paths`) and that line
@@ -118,9 +129,28 @@ carry work to another machine or session.
     `<project> sha256:<hex of the key>`. Check keys against it and reload it when it changes; you never see plain keys.
   - `integrations: [{service: <name another project provides>}]`: use that service. ShipOps writes its address and
     this project's key to `~/.config/shipops/<name>.env` (<NAME>_URL, <NAME>_KEY) and lists it in your facts.
+  - `secrets: [{vault: <path>, key: <NAME>, as: <ENV_NAME>}]`: a value from Vault (e.g. a cloud API key) in
+    `~/.config/shipops/secrets.env` (0600) on this VM, after the owner approves it on the dashboard. Only paths the
+    owner allows (Settings) work. Source it in scripts; never print, log or commit the values.
+  - `publish: {name: <public repo name>, exclude: [project.yaml, ...]}` (top level, not under needs): where
+    `shipops publish` puts the public copy (in the owner's public account) and what stays out of it. Yours to set.
+    Add `assets: ["<app>-*.apk", ...]` (glob patterns) to attach files built here to the public copy's release:
+    `shipops release-asset <vX.Y.Z> <file>` after that tag is published (e.g. the signed APK and its .sha256).
+  - `apps: [{platform: macos|ios|android, name, bundle_id|package, account: personal|work, deliver: [...]}]` (top
+    level, not under needs): the apps this project ships (docs/plans/app-builds.md). For a personal Android app,
+    ShipOps makes its signing key once (Vault) and asks the owner to register it; work apps sign only in the work org.
   - `requests: ["<anything else, in words>"]`: becomes a "Needs you" item for the owner instead of a dead end.
 - Apps on this VM are internal only (LAN routes). Only apps deployed to Kubernetes may have `public: true` routes,
   which get a login in front (default admin; `login: [household]` etc.).
+
+## What only the owner can do: file it, never just say it
+- Resolve before escalating: do it yourself, declare it under `needs:`, or `shipops request` it (the request handlers).
+  Only four kinds reach the owner: a gate word (merge/release/run/publish), a physical or interactive login, a
+  decision only the owner can make, or something a third party must do (e.g. a colleague's review).
+- File each one: `shipops owner "<one-line ask>" --kind word|login|decision|third-party --action "<exact line or URL>"
+  [--blocks "<what it holds up>"] [--check review:<owner/repo>#<n>|login:<project>|url:<page>]`. It is deduped and
+  shows on the owner's list with the action, what it blocks and its age. Then say "filed as owner item #N".
+- Never keep a "waiting on the owner" list only in chat. The one command due now still ends your reply.
 
 ## When you need something done outside this VM
 - Host-side work you cannot do from here (download a model to the NAS, a one-off lab change, access to something):
@@ -135,22 +165,50 @@ carry work to another machine or session.
   (`builds: [{name: ios, builder: <builder>}]`, builders from `shipops facts`), then
   `shipops build <target> --ref <tag|branch|sha> [--check|--upload]`. Do not wait or poll: you are told here when it
   ends, with the result or the failing lines. File a request only for what a build cannot do.
+  One command in a fresh checkout on one of your builders (e.g. a quick test on the Mac):
+  `shipops run <builder> [--ref <ref>] -- <command>`; it queues like a build and you are told when it ends.
+  Not needed any more while it still waits: `shipops build-cancel <n>`.
+  The full log of any build: `shipops build-log <n>` (`--tail N`, `--follow` while it runs). ShipOps keeps it, also when
+  the build is killed at its time limit.
+- Clean-install tests on a test machine (a VM reset to a clean snapshot before and after each run): a target with
+  `builder: <test machine>` and `script: <path>.ps1` (only that file runs, as a local admin on the machine), then
+  `shipops build <target> --ref <ref>`. Print `shipops-result: key=value` lines for the results.
+
+## Rendering
+Use `shipops render --repo OWNER/REPO --rev SHA --asset NAME --preview` for Blender assets in this project's
+own repository. Supply a full commit SHA on its default branch. The lab shares one GPU, so a queued preview
+is normal. Resume with `shipops render status RUN --wait` and download with `shipops render fetch RUN ./out`.
+Other GPU work (a web page to video, ffmpeg on the GPU, pictures from a model, this project's own released image) is
+declared under `gpu_jobs:` in project.yaml and run with `shipops gpu-job TARGET --rev SHA --preview`. The same rules
+apply. Follow it with `shipops gpu-job status RUN --wait`, `log RUN`, `cancel RUN` and `fetch RUN ./out`.
+The format and the page capture hook: `~/.config/shipops/docs/gpu-jobs.md`.
 
 ## Tools here
 - `shipops` (run it without arguments for the list): merge, release, status, overview, facts, observe, gitops-clone,
-  gitops-pr, request, requests, build, builds, publish.
+  gitops-pr, request, requests, build, builds, render, gpu-job, publish.
 - Docker, gh, Node, uv, yq, gitleaks, trufflehog (newer VMs; otherwise install with sudo).
 - `~/.config/shipops/llm.env`: OPENAI_BASE_URL / OPENAI_API_KEY for this project's AI key (allowed models only).
 - Never put secrets in the repo.
 {repo_rule}
 """
 
-RULE_PUBLIC = "- This repo is public (or gets a public release copy): no internal hostnames or IP addresses in it either."
+RULE_PUBLIC = ("- This repo is public (or gets a public release copy): no internal hostnames or IP addresses in it either.\n"
+               "  Real addresses go in config, env vars or project.yaml (never published); tests and docs use documentation\n"
+               "  addresses (192.0.2.x, 198.51.100.x, 203.0.113.x) and <name>.example. Run `shipops scan` before a PR: it lists\n"
+               "  what may not go public (secrets, private IPs, *.lan, the owner's forbidden names) with the fix; the merge gate\n"
+               "  refuses a PR that adds any. A real false positive: allowlist it in the repo's .gitleaks.toml.")
 RULE_PRIVATE = ("- This repo is private: internal hostnames and addresses are fine where they help (prefer ShipOps' names, e.g.\n"
                 "  needs.links with a port, over hard-coded addresses).")
 
 GH_WRAPPER = r"""#!/bin/sh
 # shipops: gh with this project's short-lived token from the gate (via the git credential helper). Nothing stored.
+# A VM brought in with its own `gh auth login` (an adopted VM) keeps using that login; SHIPOPS_GH=gate forces the
+# gate's token, SHIPOPS_GH=own the stored login.
+own=""
+grep -qs 'oauth_token\|user:' "${GH_CONFIG_DIR:-$HOME/.config/gh}/hosts.yml" && own=1
+case "${SHIPOPS_GH:-}" in gate) own="" ;; own) own=1 ;; esac
+[ -n "$GH_TOKEN$GITHUB_TOKEN" ] && exec /usr/bin/gh "$@"
+[ -n "$own" ] && /usr/bin/gh auth status -h github.com >/dev/null 2>&1 && exec /usr/bin/gh "$@"
 tok=$(printf 'protocol=https\nhost=github.com\n\n' | /usr/local/bin/shipops-git-credential get 2>/dev/null | sed -n 's/^password=//p')
 [ -n "$tok" ] || { echo "shipops: no GitHub token from the gate" >&2; exit 1; }
 GH_TOKEN="$tok" exec /usr/bin/gh "$@"
@@ -208,8 +266,14 @@ This VM also runs ShipOps itself, for every project, so the owner never goes to 
 - Routine, at once: `shipops ops change <project> "<message>"` (nudge another project's agent), `start`, `login`,
   `repair [--yes]` (labels to match the VMs), `sync-context`, `sync-keys` (owner keys onto the VMs), `request-take|request-done|request-reject <id>`.
 - Changes to the lab (`new`, `retire`, `stop`, `adopt`, `vm`, `publish`, anything with --yes or --apply) run only after
-  the owner sends `run <the exact command>` as a message of its own, e.g. `run retire pitops --yes`. Say which command
+  the owner sends `run <the exact command>` as a message of its own, e.g. `run retire smoker --yes`. Say which command
   and why, end the reply with that `run ...` line, then run `shipops ops <that command>` when they send it.
+- A PR another bot opened in a lab repo (any branch, e.g. a lab bot's in the infra repo): the owner's `merge <n>`
+  covers it here too: `shipops merge <lab-repo> <n> <sha>` (the sha: `git ls-remote https://github.com/<org>/<lab-repo>.git refs/pull/<n>/head`).
+- ShipOps' own settings (a request like "set publish.projects.<p>"): `shipops ops settings show [key]`, then
+  `shipops ops settings set <key> '<yaml value>'` (a dry run: shows now / new), then ask for
+  `run settings set <key> '<yaml value>' --yes`. Keys are the Settings page's fields; `publish.projects.<p>` edits one
+  entry. Who may run what (operators, steward) stays on the page.
 - The owner may SSH here (`ssh -A`) and get the server menu (shipops-menu): this VM's session, any project VM's session
   (ssh through their forwarded agent), or a shell; `s` in tmux goes back to it. A VM outside this VM's subnet needs a
   firewall request (ShipOps files it when the VM is registered); until it is applied the menu shows it unreachable.

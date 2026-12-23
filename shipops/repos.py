@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import base64
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -208,7 +209,7 @@ def status(settings, gh_factory: Callable[[], ghmod.GitHub] | None) -> dict[str,
 
 
 def _seed(gh: ghmod.GitHub, repo: str, template_path: str, run: Callable, message: str = "Start from the ShipOps project template",
-          is_template: bool = True) -> bool:
+          is_template: bool = True, author: str | None = None) -> bool:
     """First commit = the template's files, or a publish snapshot (fresh history). Main already there: False for a
     template, the update (update_from_snapshot) for a publish snapshot."""
     try:
@@ -217,7 +218,7 @@ def _seed(gh: ghmod.GitHub, repo: str, template_path: str, run: Callable, messag
     except ghmod.GitHubError:
         has_main = False
     if has_main:
-        return False if is_template else update_from_snapshot(gh, repo, template_path, run, message)
+        return False if is_template else update_from_snapshot(gh, repo, template_path, run, message, author=author)
     src = Path(os.path.expanduser(template_path))
     if is_template and not (src / "project.yaml").exists():
         raise ValueError(f"template not found at {src} (git.repo_helper.template_path)")
@@ -229,11 +230,15 @@ def _seed(gh: ghmod.GitHub, repo: str, template_path: str, run: Callable, messag
     try:
         shutil.copytree(src, work / "r", ignore=shutil.ignore_patterns(".git"))
         g = ["git", "-C", str(work / "r")]
-        for cmd in (g + ["init", "-q", "-b", "main"], g + ["add", "-A"],
+        for cmd in (g + ["init", "-q", "-b", "main"], g + ["add", "-A"], "gitlinks",
                     g + ["-c", "user.name=ShipOps", "-c", "user.email=shipops@users.noreply.github.com",
-                         "commit", "-q", "-m", message],
+                         "commit", "-q", *author_args(author), "-m", message],
                     g + ["-c", f"http.extraHeader=Authorization: Basic {auth}", "push", "-q",
                          f"https://github.com/{gh.org}/{repo}.git", "main"]):
+            if cmd == "gitlinks":
+                if not is_template:
+                    add_gitlinks(g, src, run)
+                continue
             res = run(cmd, capture_output=True, text=True, timeout=120)
             if res.returncode:
                 raise ghmod.GitHubError(f"seed: {' '.join(cmd[3:5])} failed: {(res.stderr or '').strip()[:200]}")
@@ -244,10 +249,41 @@ def _seed(gh: ghmod.GitHub, repo: str, template_path: str, run: Callable, messag
 
 PUBLISH_BRANCH = "shipops-publish/"
 GREEN = {"success", "neutral", "skipped"}
+AUTHOR_RE = re.compile(r"[^<>\n]+ <[^<>\s]+@[^<>\s]+>")
+LOOSE_AUTHOR_RE = re.compile(r"([^<>\n]*[^<>\s])\s+<?([^<>\s]+@[^<>\s]+?)>?")
+
+
+def normalize_author(text: str) -> str:
+    """'Name <email>' as git wants it; 'Name email' (angle brackets lost on the way, e.g. by a chat client) gets them."""
+    t = (text or "").strip()
+    m = None if AUTHOR_RE.fullmatch(t) else LOOSE_AUTHOR_RE.fullmatch(t)
+    return f"{m.group(1)} <{m.group(2)}>" if m else t
+
+
+def gitlinks_file(snapshot: str | Path) -> Path:
+    """Beside a publish snapshot: its submodule links, one '<sha> <path>' a line (a copy of files cannot hold them)."""
+    p = Path(os.path.expanduser(str(snapshot)))
+    return p.with_name(p.name + ".gitlinks")
+
+
+def add_gitlinks(g: list[str], snapshot: str | Path, run: Callable) -> None:
+    """Stage the snapshot's submodule links (mode 160000) as they were in the private repo."""
+    f = gitlinks_file(snapshot)
+    for line in (f.read_text().splitlines() if f.exists() else []):
+        sha, _, path = line.partition(" ")
+        res = run(g + ["update-index", "--add", "--cacheinfo", f"160000,{sha},{path}"], capture_output=True, text=True, timeout=60)
+        if res.returncode:
+            raise ghmod.GitHubError(f"submodule link {path}: {(res.stderr or '').strip()[:200]}")
+
+
+def author_args(author: str | None) -> list[str]:
+    """`--author` for the commit when the owner wants the public commits credited to them (committer stays ShipOps)."""
+    return ["--author", author] if author else []
 
 
 def update_from_snapshot(gh, repo: str, snapshot_path: str, run: Callable, message: str,
-                         wait_s: int = 600, sleep: Callable[[float], None] = time.sleep) -> dict[str, Any]:
+                         wait_s: int = 600, sleep: Callable[[float], None] = time.sleep,
+                         author: str | None = None) -> dict[str, Any]:
     """A repo that already has main (a public copy published before): the new snapshot becomes one commit on a
     branch on top of main, a PR, and (CI green) a squash merge. Main stays protected; no force push, history kept.
     Again with the same snapshot = the same branch and PR (finishes a merge that waited on CI)."""
@@ -273,11 +309,12 @@ def update_from_snapshot(gh, repo: str, snapshot_path: str, run: Callable, messa
             shutil.copytree(src, r, ignore=shutil.ignore_patterns(".git"), dirs_exist_ok=True)
             g = ["git", "-C", str(r)]
             run(g + ["add", "-A"], capture_output=True, text=True, timeout=120)
+            add_gitlinks(g, src, run)
             if not run(g + ["status", "--porcelain"], capture_output=True, text=True, timeout=60).stdout.strip():
                 return {"updated": False, "note": "the public copy already matches this snapshot"}
             for cmd in (g + ["switch", "-q", "-c", branch],
                         g + ["-c", "user.name=ShipOps", "-c", "user.email=shipops@users.noreply.github.com",
-                             "commit", "-q", "-m", message],
+                             "commit", "-q", *author_args(author), "-m", message],
                         g + hdr + ["push", "-q", url, branch]):
                 res = run(cmd, capture_output=True, text=True, timeout=300)
                 if res.returncode:
@@ -303,9 +340,27 @@ def update_from_snapshot(gh, repo: str, snapshot_path: str, run: Callable, messa
             return {**out, "note": "CI still running on the public copy; publish again to merge when it passes"}
         sleep(15)
         waited += 15
-    gh.api("PUT", f"/repos/{full}/pulls/{number}/merge", {"sha": sha, "merge_method": "squash", "commit_title": message})
+    merge = f"/repos/{full}/pulls/{number}/merge"
+    rebased = False
+    if author:    # rebase: the one snapshot commit lands as it is, authored by publish.author
+        try:
+            gh.api("PUT", merge, {"sha": sha, "merge_method": "rebase"})
+            rebased = True
+        except ghmod.GitHubError as exc:
+            if "-> 405" not in str(exc):          # 405: rebase not allowed there; anything else is a real failure
+                raise
+    if not rebased:
+        # a squash commit is authored by whoever opened the PR (the App): a Co-authored-by trailer credits the owner
+        gh.api("PUT", merge, {"sha": sha, "merge_method": "squash", "commit_title": message,
+                              **({"commit_message": f"Co-authored-by: {author}"} if author else {})})
     try:
         gh.api("DELETE", f"/repos/{full}/git/refs/heads/{branch}")
+        # An older snapshot that never merged (CI failed) is replaced by this one: close its PR.
+        for old in gh.api("GET", f"/repos/{full}/pulls?state=open&per_page=50") or []:
+            head = old.get("head") or {}
+            if str(head.get("ref", "")).startswith(PUBLISH_BRANCH) and old["number"] != number \
+                    and (head.get("repo") or {}).get("full_name") == full:
+                gh.api("PATCH", f"/repos/{full}/pulls/{old['number']}", {"state": "closed"})
     except ghmod.GitHubError:
         pass
     return {**out, "updated": True}
@@ -313,7 +368,8 @@ def update_from_snapshot(gh, repo: str, snapshot_path: str, run: Callable, messa
 
 def create(settings, name: str, account: str | None = None, visibility: str | None = None,
            gh_factory: Callable[[], ghmod.GitHub] | None = None, run: Callable = subprocess.run,
-           owner: str | None = None, seed_from: str | None = None, seed_message: str | None = None) -> dict[str, Any]:
+           owner: str | None = None, seed_from: str | None = None, seed_message: str | None = None,
+           seed_author: str | None = None) -> dict[str, Any]:
     try:
         t = target(settings, account, visibility, owner)
     except ValueError as exc:
@@ -360,7 +416,8 @@ def create(settings, name: str, account: str | None = None, visibility: str | No
             return {"ok": True, "repo": full, "existed": existed, "seeded": False, "protected": False,
                     "note": "ShipOps' GitHub App is not configured: not seeded or protected"}
         if seed_from:
-            seeded = _seed(gh, name, seed_from, run, seed_message or "First public release", is_template=False)
+            seeded = _seed(gh, name, seed_from, run, seed_message or "First public release", is_template=False,
+                           author=seed_author)
         else:
             seeded = _seed(gh, name, settings.get("git.repo_helper.template_path", "~/projects/shipops-template"), run)
         update = None

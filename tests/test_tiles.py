@@ -20,12 +20,12 @@ INLINE = """spec:
 
 
 def test_tiles_from_routes_and_links():
-    t = routes.tiles("survival", [{"name": "nomad", "port": 8080, "tile": {"title": "NOMAD", "health": "/api/health", "icon": "mdi-compass-rose"}},
+    t = routes.tiles("garden", [{"name": "nomad", "port": 8080, "tile": {"title": "NOMAD", "health": "/api/health", "icon": "mdi-compass-rose"}},
                                   {"name": "hidden", "port": 1, "homepage": False}],
-                     [{"title": "Khan Academy", "port": "8310"}], "example.internal", "Offline server", "survival.example.internal")
+                     [{"title": "Khan Academy", "port": "8310"}], "example.internal", "Offline server", "garden.example.internal")
     assert [x["title"] for x in t] == ["NOMAD", "Khan Academy"]
     assert t[0]["href"] == "https://nomad.example.internal" and t[0]["monitor"] == "https://nomad.example.internal/api/health"
-    assert t[1]["monitor"] is None and t[1]["description"] == "Offline server" and t[1]["href"] == "http://survival.example.internal:8310"
+    assert t[1]["monitor"] is None and t[1]["description"] == "Offline server" and t[1]["href"] == "http://garden.example.internal:8310"
 
 
 def test_add_tiles_to_existing_group_inline_and_idempotent():

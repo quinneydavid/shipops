@@ -22,15 +22,9 @@ SEEN_EVERY = 300                       # seconds between last_seen writes for on
 COOKIE_MAX_AGE = 400 * 86400           # Chromium's cap; the launcher sends ?k= on every start anyway
 
 # Paths the saver listener serves (everything else: 404). Exact paths, plus the static mount.
-PATHS = {"/", "/war", "/api/projects", "/api/weather", "/api/tv", "/api/tv/colour", "/api/tv/voice", "/healthz"}
+PATHS = {"/", "/war", "/api/projects", "/api/weather", "/api/tv/feed", "/api/tv", "/api/tv/colour", "/api/tv/voice", "/healthz"}
 STATIC = "/static/"
 OPEN = {"/healthz"}                    # no key needed (the launcher's reachability check)
-
-# What /api/projects carries on the saver listener: no CSRF token, no operator/system notes; per project no sign-in
-# links, session links, request text or login buttons.
-DROP_TOP = ("csrf", "operator", "system")
-DROP_PROJECT = ("login_link", "session_url", "requests", "can_login", "can_session")
-
 
 def new_key() -> str:
     return PREFIX + secrets.token_urlsafe(32)
@@ -51,10 +45,8 @@ def allowed_path(path: str) -> bool:
 
 def sanitize_projects(out: dict[str, Any]) -> dict[str, Any]:
     """Pure: the /api/projects answer as the saver listener sends it."""
-    clean = {k: v for k, v in out.items() if k not in DROP_TOP}
-    clean["projects"] = [{k: v for k, v in p.items() if k not in DROP_PROJECT} for p in out.get("projects") or []]
-    clean["saver"] = True
-    return clean
+    from . import tv
+    return {"saver": True, "projects": [tv.project(p) for p in out.get("projects") or [] if tv.slug(p.get("name"))]}
 
 
 def key_name(name: str | None, user_agent: str | None, now: float | None = None) -> str:

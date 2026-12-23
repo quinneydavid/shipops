@@ -16,11 +16,14 @@ so a VM can only ask for things for its own project, and gets no shell. Requests
   request                         -> stdin = JSON {kind, what, why, change}: host-side work for the operator (requests.py)
   requests                        -> the project's requests and their state
   build <target> <ref> <mode>     -> queue a build on a shared builder (project.yaml builds:, Settings > Builders; buildq.py)
+  render ...                      -> project-scoped Blender Jobs (the blender kind with its own arguments)
+  gpu-job <target> | <verb> <run> -> a gpu_jobs: target of project.yaml on the lab GPU; status, fetch, log, cancel (gpujobs.py)
   builds                          -> the project's builds and where they are in the queue
   ops <shipops command ...>       -> steward projects only (gate.steward): ShipOps for every project (steward.py)
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import re
 import shlex
@@ -55,8 +58,59 @@ def _github(settings: config.Settings) -> github.GitHub:
                          settings.require("git.org"))
 
 
+STDIN_CMDS = {"log-prompt": 4 * 1024 * 1024, "gitops-pr": 4 * 1024 * 1024, "request": 4 * 1024 * 1024, "owner": 64 * 1024, "runner-job": 64 * 1024, "run": 64 * 1024,
+              "release-asset": 150 * 1024 * 1024}
+SCAN_LIMIT = 160 * 1024 * 1024     # base64 characters of a scan upload; it goes to disk, never into memory as a whole
+SCAN_WAIT = 300                    # seconds a scan waits for the one before it
+
+
+def _is_steward(settings, project: str) -> bool:
+    from . import steward
+    return steward.is_steward(settings, project)
+
+
+def stdin_for(original: str, stream) -> str:
+    """Only the commands that take stdin read it, matched by the whole first word: `requests` once matched
+    "request" and waited forever on a caller whose stdin stayed open (the agent's shell)."""
+    word = original.split(maxsplit=1)[0] if original.strip() else ""
+    return stream.read(STDIN_CMDS[word]) if word in STDIN_CMDS else ""
+
+
+def save_upload(stream, path, limit: int = SCAN_LIMIT) -> None:
+    """Base64 from `stream` (bytes) into the file `path`, a piece at a time. Raises ValueError on anything else."""
+    import base64
+    rest, left = b"", limit
+    with open(path, "wb") as f:
+        while left > 0 and (piece := stream.read(min(left, 1024 * 1024))):
+            left -= len(piece)
+            piece = rest + b"".join(piece.split())
+            cut = len(piece) // 4 * 4
+            f.write(base64.b64decode(piece[:cut], validate=True))
+            rest = piece[cut:]
+        if rest and left > 0:
+            raise ValueError("the upload stopped early")
+
+
+@contextlib.contextmanager
+def one_scan(path: str, wait: float = SCAN_WAIT):
+    """One scan at a time in this container: the scanners and the unpacked trees are large, and running out of memory
+    ends every other gate command too, also a merge."""
+    import fcntl
+    with open(path, "a") as f:
+        end = time.monotonic() + wait
+        while True:
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= end:
+                    raise TimeoutError from None
+                time.sleep(0.2)
+        yield
+
+
 def handle(project: str, original: str, settings: config.Settings, reg: registry.Registry,
-           stdin_text: str = "", gh: github.GitHub | None = None) -> dict[str, Any]:
+           stdin_text: str = "", gh: github.GitHub | None = None, *, render_stream=None, upload=None) -> dict[str, Any]:
     p = reg.get(project)
     if not p:
         return {"ok": False, "error": f"unknown project {project}"}
@@ -116,15 +170,76 @@ def handle(project: str, original: str, settings: config.Settings, reg: registry
             body = reqmod.validate(json.loads(stdin_text or "{}"))
         except (ValueError, reqmod.RequestError) as exc:
             return {"ok": False, "error": str(exc)}
+        import time as _t
+        from . import requestcheck
+        verdict = requestcheck.check(body, reg.get(project) or {"name": project}, reg.requests(project, limit=100),
+                                     [r["name"] for r in reg.all()], _t.time())
+        if verdict["action"] == "refuse":
+            reg.audit("gate", "request-refused", project, what=body["what"][:120])
+            return {"ok": False, "error": verdict["text"]}
+        if verdict["action"] == "reuse":
+            old = verdict["request"]
+            state = old["state"] if old["state"] in reqmod.OPEN + ("waiting-owner",) else "open"
+            reg.request_set(old["id"], state, requestcheck.merge_note(old, body), old.get("by") or "")
+            reg.audit("gate", "request-again", project, id=old["id"], was=old["state"])
+            return {"ok": True, "id": old["id"], "reused": True,
+                    "next": f"same as request #{old['id']} ({old['state']}): added to it instead of a new request"
+                            + ("; reopened" if state != old["state"] else "") + ". `shipops requests` shows its state."}
         rid, _ = reg.request_add(project, body["kind"], body["what"], body["why"], body["change"], source="agent")
         reg.audit("gate", "request", project, id=rid, kind=body["kind"])
         return {"ok": True, "id": rid, "next": reqmod.filed_text(rid, reqmod.operator_of(settings, reg))}
+
+    if cmd == "owner":                         # an owner item (docs/plans/owner-list.md): only what the owner can do
+        from . import owneritems
+        try:
+            item = owneritems.validate(json.loads(stdin_text or "{}"))
+        except (owneritems.OwnerItemError, ValueError) as exc:
+            return {"ok": False, "error": str(exc)}
+        return {"ok": True, **owneritems.file(reg, project, item)}
+
+    if cmd == "runner-job":                    # a work repo's queued pool job, from the project VM (vmsource.py)
+        from . import vmsource, workmerge
+        if not workmerge.on_vm(p, settings):
+            return {"ok": False, "error": "runner-job is for work-org projects (git.vm_merge_owners)"}
+        return vmsource.gate_runner_job(settings, reg, project, rest, stdin_text)
 
     if cmd == "requests":
         from . import requests as reqmod
         rows = reg.requests(project, limit=30)
         op = reqmod.operator_of(settings, reg)
         return {"ok": True, "requests": [reqmod.view(r) for r in rows], "operator": op, "text": reqmod.text(rows, project, op)}
+
+    if cmd == "build-log":                     # the full log of one of this project's builds (kept by ShipOps)
+        from . import buildq
+        if not rest or not rest[0].isdigit():
+            return {"ok": False, "error": "usage: build-log <number> [<tail lines>]"}
+        j = reg.job_get(int(rest[0]))
+        if not j or j["project"] != project:
+            return {"ok": False, "error": f"no build #{rest[0]} of {project}"}
+        tail = int(rest[1]) if len(rest) > 1 and rest[1].isdigit() else None
+        text = buildq.read_log(j["id"], tail=tail)
+        return {"ok": True, "state": j["state"], "size": len(text),
+                "text": text or f"(no log yet for build #{j['id']}, state {j['state']})"}
+
+    if cmd == "build-cancel":                  # a waiting build of this project out of the queue
+        from . import buildq
+        if len(rest) != 1 or not rest[0].isdigit():
+            return {"ok": False, "error": "usage: build-cancel <number>"}
+        return buildq.cancel(reg, project, int(rest[0]))
+
+    if cmd in ("render", "gpu-job"):
+        from . import gpujobs, render
+        if not p.get("repo") or p.get("state") == "retired":
+            return {"ok": False, "error": f"{cmd} requires an active project with a registered repository"}
+        try:
+            if cmd == "gpu-job":
+                return gpujobs.handle(p, full_repo, rest, settings, reg, lambda: gh or _github(settings), render_stream)
+            return render.handle(project, full_repo, rest, settings, reg, lambda: gh or _github(settings), render_stream)
+        except render.RenderError as exc:
+            reg.audit(f"vm:{project}", "render-failed", project, args=" ".join(rest[:1]), error=str(exc)[:300])
+            return {"ok": False, "error": str(exc)}
+        except (github.GitHubError, OSError, ValueError, KeyError) as exc:
+            return {"ok": False, "error": f"{cmd} failed ({type(exc).__name__}). Check source access and run metadata."}
 
     if cmd == "builds":
         from . import buildq
@@ -137,6 +252,17 @@ def handle(project: str, original: str, settings: config.Settings, reg: registry
     on_owner = project_owner != getattr(gh, "org", project_owner) and hasattr(gh, "for_owner")
     proj_gh = gh.for_owner(project_owner) if on_owner else gh
     pick = lambda repo: proj_gh if repo == project_repo else org_gh   # noqa: E731
+    if cmd == "run":
+        from . import buildq
+        if len(rest) != 2:
+            return {"ok": False, "error": "usage: run <builder> <ref>  (the command on stdin)"}
+        try:
+            out = buildq.queue_run(settings, reg, project, rest[0], rest[1], stdin_text,
+                                   proj_gh.file(project_repo, "project.yaml"),
+                                   lambda ref: (proj_gh.commit(project_repo, ref) or {}).get("sha", ""))
+        except (buildq.BuildError, github.GitHubError) as exc:
+            return {"ok": False, "error": str(exc)}
+        return {"ok": True, **out}
     if cmd == "build":
         from . import buildq
         if len(rest) != 3:
@@ -156,7 +282,9 @@ def handle(project: str, original: str, settings: config.Settings, reg: registry
                                                                  "checks": "read", "statuses": "read", "actions": "read"})
             reg.audit("gate", "git-token", project, repos=others, access="read")
             return {"ok": True, **tok, "scope": "lab"}
-        tok = proj_gh.token(repositories=[project_repo], permissions={"contents": "write", "pull_requests": "write", "metadata": "read",
+        tok = proj_gh.token(repositories=[project_repo], permissions={"contents": "write", "pull_requests": "write",
+                                                                      "workflows": "write",  # the VM pushes .github/workflows (its own builds)
+                                                                      "metadata": "read",
                                                                       # read CI: gh pr checks / gh run view (never merge: the gate does)
                                                                       "checks": "read", "statuses": "read", "actions": "read"})
         reg.audit("gate", "git-token", project, repos=[project_repo])
@@ -246,11 +374,19 @@ def handle(project: str, original: str, settings: config.Settings, reg: registry
 
     if cmd == "merge":
         from . import gitops_pr as gp
+        if rest and "/" in rest[0] and rest[0].lower() == str(p["extra"].get("public_repo") or "").lower():
+            rest = [rest[0].split("/", 1)[1], *rest[1:]]          # owner/name of the public copy: its name
         if len(rest) not in (2, 3) or not REPO_RE.match(rest[0]) or not rest[1].isdigit() or \
                 (len(rest) == 3 and not re.fullmatch(r"[0-9a-f]{7,40}", rest[2])):
             return {"ok": False, "error": "usage: merge <repo> <number> [<sha>]  (the sha may be left out for PRs ShipOps opened)"}
         repo, number = rest[0], int(rest[1])
-        gh = pick(repo)
+        pub_full = str(p["extra"].get("public_repo") or "")
+        pub_owner, _, pub_name = pub_full.partition("/")
+        if pub_name and repo == pub_name and repo != project_repo and hasattr(org_gh, "for_owner"):
+            gh = org_gh.for_owner(pub_owner)            # the public copy lives in the owner's public account
+        else:
+            pub_name = ""
+            gh = pick(repo)
         pr = gh.pr(repo, number)
         full_sha = (pr.get("head") or {}).get("sha", "")
         if len(rest) == 3:
@@ -268,8 +404,24 @@ def handle(project: str, original: str, settings: config.Settings, reg: registry
                                  project_repo=project_repo, lab_repos=lab_repos, apply_repos=apply_repos,
                                  paths=tuple(p["extra"].get("paths") or ()),
                                  owner_only_labels=tuple(settings.get("merge.owner_only_labels") or guard.OWNER_ONLY_LABELS),
+                                 public_repo=pub_name, steward=_is_steward(settings, project),
+                                 release_pr=release_of(p, pr, repo, number, project, project_repo),
                                  files=tuple(gh.pr_files(repo, number)) if p["extra"].get("paths") and repo == project_repo else ())
         problems = guard.check_merge(facts)
+        from . import publish as pubmod, secretguard
+        if repo == project_repo:                    # every project, public or private: no secret in what the PR adds
+            secrets_found = secretguard.added_secret_hits(gh.pr_patches(repo, number), gh.file(repo, ".gitleaks.toml", full_sha))
+            if secrets_found:
+                problems.append(f"this PR adds {len(secrets_found)} secret(s) (gitleaks): " + "; ".join(secrets_found[:10])
+                                + ". Take them out of the commits, rotate any real one; a false positive goes in .gitleaks.toml")
+        pyaml = gh.file(repo, "project.yaml", full_sha) if repo == project_repo else None
+        if repo == project_repo and pubmod.is_published(settings, p, pyaml):
+            ex = list(settings.get("publish.exclude") or [".shipops/"]) + list(pubmod.project_conf(settings, project, pyaml).get("exclude") or [])
+            hits = pubmod.added_hits(gh.pr_patches(repo, number), settings.get("publish.forbidden") or [],
+                                     gh.file(repo, ".gitleaks.toml", full_sha), ex)
+            if hits:
+                problems.append(f"{repo} is public: this PR adds {len(hits)} internal name(s) that may not go public "
+                                f"(run `shipops scan` for what to do): " + "; ".join(hits[:10]) + (" ..." if len(hits) > 10 else ""))
         from . import gitops_pr, scope as scopemod
         if repo == scopemod.gitops_repo(settings) and repo != project_repo and \
                 not gitops_pr.owned(p["extra"], repo, number, full_sha):
@@ -278,8 +430,9 @@ def handle(project: str, original: str, settings: config.Settings, reg: registry
         if problems:
             reg.audit("gate", "merge-refused", project, repo=repo, number=number, problems=problems)
             return {"ok": False, "refused": problems}
-        result = gh.merge(repo, number, full_sha)
-        reg.audit("gate", "merged", project, repo=repo, number=number, sha=full_sha)
+        # the project's own repo: rebase, so main shows the PR's commit authors (the owner), not the App
+        result = gh.merge(repo, number, full_sha, "rebase" if repo == project_repo else "squash")
+        reg.audit("gate", "merged", project, repo=repo, number=number, sha=full_sha, method=result.get("method", "squash"))
         rel = p["extra"].get("release") or {}
         if rel.get("pr") == number and rel.get("deploy_repo") == repo and rel.get("state") == "pr-open" and result.get("merged"):
             reg.update(project, extra={"release": {**rel, "state": "merged", "t_merged": time.time()}})   # status --wait sees it at once
@@ -297,7 +450,7 @@ def handle(project: str, original: str, settings: config.Settings, reg: registry
         if len(rest) != 1 or not VERSION_RE.match(rest[0]):
             return {"ok": False, "error": "usage: release <x.y.z>"}
         recent = [a for a in reg.audit_log(project, limit=50) if a["action"] in registry.PROMPT_ACTIONS
-                  and time.time() - a["ts"] < 900
+                  and time.time() - a["ts"] < guard.RELEASE_WINDOW_S
                   and guard.owner_command(json.loads(a["detail"]).get("text", "")) in (("release", rest[0]), ("release", "v" + rest[0]))]
         if not recent:
             return {"ok": False, "refused": [f"Unable to release {rest[0]}. The owner has not sent `release {rest[0]}` in this session recently."]}
@@ -335,20 +488,72 @@ def handle(project: str, original: str, settings: config.Settings, reg: registry
                 "next": "lab build started: run `shipops status` (it says when the deploy PR is open)" if deploys
                         else "tagged (this project does not deploy to the lab)"}
 
+    if cmd == "release-asset":                 # a built file onto the public copy's release (releaseasset.py)
+        from . import releaseasset
+        return releaseasset.gate(settings, reg, project, p, rest, stdin_text, org_gh)
+
+    if cmd == "scan":                          # the publish scans on the VM's working tree (tar.gz, base64, on stdin)
+        import io, tarfile, tempfile as tf, shutil as sh
+        from pathlib import Path
+        from . import publish as pubmod
+        work = Path(tf.mkdtemp(prefix="shipops-scan-"))
+        try:
+            save_upload(upload or io.BytesIO((stdin_text or "").encode()), work / "upload")
+            with one_scan(str(Path(tf.gettempdir()) / "shipops-scan.lock")):
+                (work / "tree").mkdir()
+                with tarfile.open(work / "upload", mode="r:gz") as t:
+                    t.extractall(work / "tree", filter="data")
+                (work / "upload").unlink()
+                problems = pubmod.scan_tree(work / "tree", settings, project)
+        except TimeoutError:
+            return {"ok": False, "error": "other scans are still running; try again in a few minutes"}
+        except (ValueError, tarfile.TarError, OSError, EOFError) as exc:
+            return {"ok": False, "error": f"could not scan the files sent ({exc}); the upload is cut at 160 MB of base64 "
+                                          "- add big folders to publish.exclude or .gitignore"}
+        finally:
+            sh.rmtree(work, ignore_errors=True)
+        reg.audit("gate", "scan", project, findings=len(problems))
+        return {"ok": not problems, "findings": len(problems), "text": pubmod.report(problems)}
+
     if cmd == "publish":                       # fresh public repo after scans, only on the owner's word in this session
         said = [a for a in reg.audit_log(project, limit=50) if a["action"] in registry.PROMPT_ACTIONS
                 and time.time() - a["ts"] < 900 and guard.owner_command(json.loads(a["detail"]).get("text", "")) == ("publish", project)]
-        if not said:
-            return {"ok": False, "refused": [f"Unable to publish {project}. The owner has not sent `publish {project}` in this session recently."]}
         from . import publish as pub
+        if not said:                           # no word here: a dry run, and one approval item on the owner's list
+            dry = pub.publish(settings, p, lambda: org_gh, yes=False)
+            if dry.get("refused"):
+                return {"ok": False, "refused": [f"publish {project} would be refused: {len(dry['refused']) + dry.get('more', 0)} "
+                                                 f"finding(s), e.g. {dry['refused'][0]}. Run `shipops scan` and fix them first."]}
+            if not dry.get("ok"):
+                return dry
+            what = (f"publish {project}: {dry.get('from')} -> {dry.get('to')} ({dry.get('files')} files, scans clean)")
+            rid, _ = reg.request_add(project, "other", what, why="the project's agent asked for a publish",
+                                     change=f"approve in the steward session: run publish {project} --yes",
+                                     for_whom="owner", source="agent", key="publish")
+            reg.audit("gate", "publish-asked", project, request=rid, to=dry.get("to"))
+            return {"ok": True, "asked": True, "request": rid,
+                    "next": f"publish {project} is on the owner's list (request #{rid}): {what}. The owner approves it with "
+                            f"`run publish {project} --yes` in the steward session; you are told here when it is done."}
         res = pub.publish(settings, p, lambda: org_gh, yes=True)
         reg.audit("gate", "published" if res.get("ok") else "publish-refused", project,
-                  repo=res.get("repo"), findings=len(res.get("refused") or []))
+                  repo=res.get("repo"), findings=len(res.get("refused") or []), sent=pub.went_out(res))
         if res.get("ok"):
             reg.update(project, extra={"public_repo": res["repo"], "public": True, "code": "public"})
         return res
 
     return {"ok": False, "error": f"unknown command {cmd}"}
+
+
+def release_of(p: dict, pr: dict, repo: str, number: int, project: str, project_repo: str) -> str:
+    """The version a PR belongs to, when the owner's `release X` may cover it: the project's version PR (title
+    "Release X", on a shipops/<project>/ branch) or ShipOps' deploy PR of the current release X. Else ""."""
+    rel = (p.get("extra") or {}).get("release") or {}
+    if rel.get("pr") == number and rel.get("deploy_repo") == repo and rel.get("version"):
+        return str(rel["version"])
+    m = re.fullmatch(r"Release v?(\d+\.\d+\.\d+)", (pr.get("title") or "").strip())
+    if m and repo == project_repo and ((pr.get("head") or {}).get("ref") or "").startswith(f"shipops/{project}/"):
+        return m.group(1)
+    return ""
 
 
 def dep_state(reg: registry.Registry, gh: github.GitHub, dep: str) -> dict[str, bool]:
@@ -364,6 +569,7 @@ def dep_state(reg: registry.Registry, gh: github.GitHub, dep: str) -> dict[str, 
 
 def main(project: str, settings: config.Settings, reg: registry.Registry) -> int:
     import os
+    os.environ.update(incluster_env(dict(os.environ), os.path.exists(SA_TOKEN)))   # kubectl (render, observe) in-cluster
     original = os.environ.get("SSH_ORIGINAL_COMMAND", "")
     if original.split(" ", 1)[0] == "ops":     # steward: a ShipOps command for any project, output streams (steward.py)
         from . import steward
@@ -373,12 +579,18 @@ def main(project: str, settings: config.Settings, reg: registry.Registry) -> int
             print(f"refused: {exc}", file=sys.stderr)
             return 2
         return steward.run(project, rest, settings, reg)
-    stdin_text = sys.stdin.read(4 * 1024 * 1024) if original.startswith(("log-prompt", "gitops-pr", "request")) else ""
+    stdin_text = stdin_for(original, sys.stdin)
+    binary = original.split()[:2] in (["render", "fetch"], ["gpu-job", "fetch"])
     try:
-        out = handle(project, original, settings, reg, stdin_text)
+        out = handle(project, original, settings, reg, stdin_text, render_stream=sys.stdout.buffer if binary else None,
+                     upload=sys.stdin.buffer if original.split()[:1] == ["scan"] else None)
     except (github.GitHubError, config.ConfigError) as exc:
         out = {"ok": False, "error": str(exc)}
-    print(json.dumps(out))
+    if binary:
+        if not out.get("ok"):
+            print(out.get("error", "fetch failed"), file=sys.stderr)
+    else:
+        print(json.dumps(out))
     return 0 if out.get("ok") else 1
 
 
@@ -475,7 +687,8 @@ def repoint(settings: config.Settings, reg: registry.Registry, ssh=None, oc_host
 
 # --- the operator's door: a chat bot (or a person) running ShipOps commands through the gate -----------------------
 CLI_ALLOW_DEFAULT = ["list", "status", "new", "change", "login", "stop", "start", "health", "capacity", "retire",
-                     "doctor", "secrets", "requests", "request-take", "request-note", "request-done", "request-reject", "overview"]
+                     "doctor", "secrets", "requests", "request-take", "request-note", "request-done", "request-reject", "request-pass",
+                     "request-wait", "overview", "needs", "note", "notes", "note-rm"]
 
 
 def cli_authorized_line(label: str, public_key: str, shipops_bin: str) -> str:
@@ -527,5 +740,6 @@ def cli_main(label: str, settings: config.Settings, reg: registry.Registry) -> i
         return 2
     reg.audit(f"gate-cli:{label}", "command", args[1] if len(args) > 1 and not args[1].startswith("-") else None,
               command=" ".join(args)[:200])
+    os.environ["SHIPOPS_ACTOR"] = f"gate-cli:{label}"    # requests, passes and notes name the operator, like the steward
     from . import cli
     return cli.main(args)

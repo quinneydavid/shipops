@@ -81,6 +81,37 @@ BUILDER_RUNCMD = [
     "curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sh -s -- -b /usr/local/bin",
 ]
 
+# guest tools (NGT) from the ISO Prism inserted (shipops never downloads it): install, then check the agent runs
+NGT_INSTALL_CMD = ("d=$(blkid -L NUTANIX_TOOLS 2>/dev/null); [ -n \"$d\" ] || { echo NGT-NO-ISO; exit 0; }; "
+                   "sudo mkdir -p /mnt/ngt && sudo mount -o ro \"$d\" /mnt/ngt && "
+                   "sudo python3 /mnt/ngt/installer/linux/install_ngt.py >/tmp/ngt-install.log 2>&1; rc=$?; "
+                   "sudo umount /mnt/ngt; tail -n 3 /tmp/ngt-install.log; "
+                   "systemctl is-active --quiet ngt_guest_agent && echo NGT-OK || echo NGT-FAIL rc=$rc")
+# the image must not carry the builder's NGT identity: each VM gets its own config ISO from Prism
+NGT_FORGET = ("sudo systemctl stop ngt_guest_agent 2>/dev/null; "
+              "sudo rm -f /usr/local/nutanix/ngt/config/ca-cert.pem /usr/local/nutanix/ngt/config/client-cert.pem "
+              "/usr/local/nutanix/ngt/config/client-key.pem; true")
+# on a VM from the image after Prism inserted its config ISO: the agent picks it up on restart
+NGT_CONFIGURE_CMD = ("sudo systemctl restart ngt_guest_agent 2>/dev/null; sleep 20; "
+                     "systemctl is-active --quiet ngt_guest_agent && echo NGT-OK || echo NGT-FAIL")
+
+
+def has_ngt(img: dict | None) -> bool:
+    """Pure: was this golden image built with working guest tools?"""
+    d = (img or {}).get("detail") or {}
+    if isinstance(d, str):                                  # the registry keeps it as JSON text
+        try:
+            d = json.loads(d)
+        except ValueError:
+            return False
+    return isinstance(d, dict) and d.get("ngt") == "ok"
+
+
+def ngt_result(out: str) -> str:
+    """Pure: ok / no-iso / failed from an NGT command's output."""
+    return "ok" if "NGT-OK" in out else "no-iso" if "NGT-NO-ISO" in out else "failed"
+
+
 CLEAN_SCRIPT = ("sudo cloud-init clean --logs --seed && sudo rm -f /etc/ssh/ssh_host_* && "
                 "sudo truncate -s 0 /etc/machine-id && sudo rm -rf /home/dev/.cache /home/dev/.bash_history "
                 "/var/lib/shipops/scan.json && sudo sync")

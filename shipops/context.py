@@ -8,6 +8,7 @@ Pushed in one SSH call per VM (files land atomically, nothing is read back excep
   /etc/shipops/lab-repos                  which repos get read-only tokens
   ~/.claude/CLAUDE.md                     the agent guide (vmtools.AGENT_GUIDE)
   ~/.claude/settings.json                 ShipOps' hook + permissions merged in; the agent's own entries are kept
+  ~/.config/shipops/docs/*.md             longer guides an agent opens when it needs one (guides/)
   ~/.config/shipops/facts.md              the project's lab facts (facts.py)
   git config credential.useHttpPath       so the helper sees which repo a token is for
   ~/.tmux.conf                            vm.tmux_conf lines the user's file does not set yet (mouse, history)
@@ -23,9 +24,44 @@ import hashlib
 import json
 import shlex
 import time
+from pathlib import Path
 from typing import Any, Callable
 
-from . import cloudinit, servermenu, steward, vmtools
+from . import cloudinit, servermenu, steward, vmtools, secretguard, vmsource, workmerge
+
+# Installed only on managed Claude VMs when enabled. Never store the status-line input.
+QUOTA_COMMAND = "/usr/local/bin/shipops-quota"
+QUOTA_SCRIPT = r"""#!/usr/bin/env python3
+import json, os, pathlib, sys, tempfile, time
+
+path = pathlib.Path.home() / ".shipops" / "quota.json"
+reading = {}
+try:
+    read = "--read" in sys.argv
+    data = json.loads(path.read_text()) if read else json.load(sys.stdin).get("rate_limits") or {}
+    for key in ("five_hour", "seven_day"):
+        window = data.get(key) or {}
+        used, reset = window.get("used_percentage"), window.get("resets_at")
+        if type(used) in (int, float) and 0 <= used <= 100 and type(reset) is int and reset > time.time():
+            reading[key] = {"used_percentage": used, "resets_at": reset}
+    if reading:
+        at = data.get("observed_at") if read else int(time.time())
+        if type(at) is int:
+            reading["observed_at"] = at
+    if not read:
+        path.parent.mkdir(mode=0o700, exist_ok=True)
+        with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as f:
+            json.dump(reading, f)
+        os.replace(f.name, path)
+except (OSError, ValueError, TypeError, AttributeError):
+    reading = {}
+if "--read" in sys.argv:
+    print(json.dumps(reading))
+else:
+    print("  ".join(label + " " + str(round(100 - reading[key]["used_percentage"], 1)) + "% left"
+                    for key, label in (("five_hour", "5h"), ("seven_day", "7d")) if key in reading))
+"""
+
 
 SETTINGS_MERGE = r"""
 import json, os, sys
@@ -46,9 +82,16 @@ for k, v in want.get("permissions", {}).items():
     if k not in ("allow", "deny", "ask"):
         perms[k] = v
 for k, v in want.get("env", {}).items():            # ShipOps' env (TMPDIR on disk); the agent's other keys are kept
+    v = os.path.expanduser(v) if isinstance(v, str) else v   # this VM's own home (an adopted VM's user is not dev)
     cur.setdefault("env", {})[k] = v
     if k == "TMPDIR":
-        os.makedirs(os.path.expanduser(v), exist_ok=True)
+        os.makedirs(v, exist_ok=True)
+if "skipDangerousModePermissionPrompt" in want:   # auto mode starts sessions in bypassPermissions: no confirm screen
+    cur["skipDangerousModePermissionPrompt"] = want["skipDangerousModePermissionPrompt"]
+if "statusLine" in want:
+    cur.setdefault("statusLine", want["statusLine"])
+elif isinstance(cur.get("statusLine"), dict) and cur["statusLine"].get("command") == "/usr/local/bin/shipops-quota":
+    cur.pop("statusLine")
 hooks = cur.setdefault("hooks", {})
 for ev, entries in want.get("hooks", {}).items():
     mine = [e for e in hooks.get(ev, []) if not any("/usr/local/bin/shipops" in h.get("command", "") for h in e.get("hooks", []))]
@@ -61,6 +104,12 @@ os.replace(tmp, p)
 """
 
 
+def guides() -> list[tuple[str, str, str, bool]]:
+    """The guides in shipops/guides, for ~/.config/shipops/docs on every VM."""
+    return [(f"~/.config/shipops/docs/{f.name}", "0644", f.read_text(), False)
+            for f in sorted((Path(__file__).parent / "guides").glob("*.md"))]
+
+
 def files_for(project: dict, settings, public: bool, spec: dict | None = None) -> list[tuple[str, str, str, bool]]:
     """Pure: (path, mode, content, needs root) for the managed files (facts excluded). spec: the project's parsed
     project.yaml (product name and opt-out for agent.standards), None when unknown."""
@@ -71,8 +120,12 @@ def files_for(project: dict, settings, public: bool, spec: dict | None = None) -
         ("/usr/local/bin/shipops-log-prompt", "0755", cloudinit.PROMPT_HOOK, True),
         ("/usr/local/bin/shipops-git-credential", "0755", cloudinit.GIT_CREDENTIAL, True),
         ("/etc/shipops/lab-repos", "0644", labs + "\n", True),
-        ("~/.claude/CLAUDE.md", "0644", vmtools.guide(public, steward.is_steward(settings, name), vmtools.standards(settings, name, spec)), False),
-    ]
+        ("~/.claude/CLAUDE.md", "0644", vmtools.guide(public, steward.is_steward(settings, name), vmtools.standards(settings, name, spec))
+         + (workmerge.GUIDE if workmerge.on_vm(project, settings) else ""), False),
+    ] + guides() + secretguard.hook_files() + ([(workmerge.HOOK_PATH, "0755", workmerge.HOOK, True),
+                                     ("/usr/local/bin/shipops-runner-poll", "0755", vmsource.POLLER, True),
+                                     ("/etc/shipops/runner-repo", "0644", (project.get("repo") or "") + "\n", True)]
+                                    if workmerge.on_vm(project, settings) else [])
 
 
 def extra_for(project: dict, settings) -> list[str]:
@@ -80,7 +133,8 @@ def extra_for(project: dict, settings) -> list[str]:
     elsewhere)."""
     return [servermenu.tmux_script(servermenu.tmux_lines(settings) +
                                    ([servermenu.TMUX_MENU_KEY] if steward.is_steward(settings, project["name"]) else [])),
-            servermenu.menu_script(steward.is_steward(settings, project["name"]))]
+            servermenu.menu_script(steward.is_steward(settings, project["name"])), secretguard.INSTALL,
+            vmsource.CRON if workmerge.on_vm(project, settings) else vmsource.CRON_OFF]
 
 
 def version(files: list[tuple[str, str, str, bool]], claude_settings: dict, extra: list[str] | None = None) -> str:
@@ -96,7 +150,7 @@ def version(files: list[tuple[str, str, str, bool]], claude_settings: dict, extr
 def script(files: list[tuple[str, str, str, bool]], claude_settings: dict | None, facts_md: str | None,
            ver: str | None, extra: list[str] | None = None) -> str:
     """Pure: the one shell script run on the VM (as the dev user, sudo for system paths)."""
-    out = ["set -e", "mkdir -p ~/.claude ~/.config/shipops ~/.cache/shipops"]
+    out = ["set -e", "mkdir -p ~/.claude ~/.config/shipops/docs ~/.cache/shipops"]
     for path, mode, content, root in files:
         b64 = base64.b64encode(content.encode()).decode()
         dest = path.replace("~/", "$HOME/", 1)
@@ -109,7 +163,9 @@ def script(files: list[tuple[str, str, str, bool]], claude_settings: dict | None
         # the gh wrapper only where the real gh exists (install_gh puts it there on the first change)
         b64 = base64.b64encode(vmtools.GH_WRAPPER.encode()).decode()
         out.append(f"if [ -x /usr/bin/gh ]; then printf '%s' {shlex.quote(b64)} | base64 -d | sudo tee /usr/local/bin/gh >/dev/null && sudo chmod 0755 /usr/local/bin/gh; fi")
-        out.append("git config --global credential.https://github.com.helper /usr/local/bin/shipops-git-credential")
+        # add ShipOps' helper next to any the VM already has (an adopted VM's own gh login stays first); never replace them
+        out.append("git config --global --get-all credential.https://github.com.helper 2>/dev/null | grep -qx /usr/local/bin/shipops-git-credential "
+                   "|| git config --global --add credential.https://github.com.helper /usr/local/bin/shipops-git-credential")
         out.append("git config --global credential.https://github.com.useHttpPath true")
         out.append("rm -f ~/.cache/shipops/git-token.json")          # the old single-token cache
     if claude_settings is not None:
@@ -179,11 +235,21 @@ def sync(settings, reg, names: list[str] | None = None, facts_only: bool = False
             else:
                 files = files_for(p, settings, vmtools.is_public(p), project_yaml(gh, p))
                 extra = extra_for(p, settings)
-                ver = version(files, cloudinit.CLAUDE_SETTINGS, extra)
-                body = script(files, cloudinit.CLAUDE_SETTINGS, facts_md, ver, extra)
+                cs = workmerge.claude_settings(cloudinit.CLAUDE_SETTINGS, p, settings)
+                if settings.get("tv.collect_quota") is True and p.get("harness") == "claude" and not x.get("adopted"):
+                    files.append((QUOTA_COMMAND, "0755", QUOTA_SCRIPT, True))
+                    cs = {**cs, "statusLine": {"type": "command", "command": QUOTA_COMMAND}}
+                ver = version(files, cs, extra)
+                body = script(files, cs, facts_md, ver, extra)
             if dry_run:
                 results.append({"name": name, "ok": True, "detail": f"would push context {ver} ({len(body)} bytes)"})
                 continue
+            from . import gate as gatemod, keys as keysmod
+            if keysmod.key_exists(f"{name}-gate") and settings.get("gate.host"):   # the gate's ssh alias, always current
+                host, user, port = gatemod.gate_target(settings)
+                fix = gatemod.replace_block_command("~/.ssh/config", "shipops-gate",
+                                                    gatemod.ssh_block("shipops-gate", host, user, "~/.ssh/shipops-gate", port))
+                body = f"if ! grep -qs '^Host shipops-gate$' ~/.ssh/config; then\n{fix}\nfi\n" + body   # only when missing
             res = ssh(name, body, timeout=90, check=False)
             ok = "SHIPOPS-SYNC-OK" in res
             if ok:

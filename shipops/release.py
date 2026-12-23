@@ -15,7 +15,7 @@ project.yaml, optional (defaults come from the import: the image the GitOps repo
     version_file: app/__init__.py      # the gate refuses "release X" unless this file mentions X
     registries: [harbor, ghcr]         # [harbor] = lab only
     images:
-      - name: sg-miles-advisor         # the Build in the build service; lab image <release.build.registry>/<name>
+      - name: miles-planner         # the Build in the build service; lab image <release.build.registry>/<name>
         replaces: sg-card-advisor      # optional: the image name the GitOps repo uses today (renamed in the deploy PR)
         dockerfile: deploy/Dockerfile  # optional: when the Build does not exist yet, ShipOps opens a GitOps PR that
         context: .                     # adds it (source = the project repo, this Dockerfile and context); default
@@ -158,7 +158,16 @@ def bump(text: str, registry: str, old: str, new: str, version: str, digest: str
     """Pure: point every reference to <registry>/<old> at <registry>/<new>:<version>@<digest>. Handles both forms:
          image: reg/old:1.2.3@sha256:...                 (plain manifests, app-template `image:` strings)
          repository: reg/old  +  tag: 1.2.3@sha256:...   (Helm values: the tag line follows within 3 lines)
+    A Job is left alone: its pod template can never change, so a new image there makes Flux fail on the whole
+    Kustomization, and with it every app in it (23 Dec 2026). Flux may replace one that carries its force annotation.
     Returns (text, number of references changed)."""
+    parts = re.split(r"(?m)^(---[^\n]*\n)", text)
+    if len(parts) > 1:
+        done = [(p, 0) if i % 2 else bump(p, registry, old, new, version, digest) for i, p in enumerate(parts)]
+        return "".join(p for p, _ in done), sum(k for _, k in done)
+    if re.search(r"^kind:\s*[\"']?Job[\"']?\s*(#.*)?$", text, re.M) and not re.search(
+            r"kustomize\.toolkit\.fluxcd\.io/force[\"']?:\s*[\"']?[Ee]nabled", text):
+        return text, 0
     reg, n = re.escape(registry.rstrip("/")), 0
     ref = re.compile(rf"({reg}/){re.escape(old)}:[A-Za-z0-9._-]+(@sha256:[a-f0-9]{{64}})?(?=[\s\"']|$)", re.M)
     text, k = ref.subn(lambda m: f"{m.group(1)}{new}:{version}@{digest}", text)

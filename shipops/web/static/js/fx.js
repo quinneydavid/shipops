@@ -32,9 +32,12 @@ const FinishShader = {
     }`,
 };
 
-export async function createComposer(renderer, scene, cam, { low = false } = {}) {
+export async function createComposer(renderer, scene, cam, { low = false, samples = 0 } = {}) {
   const composer = new EffectComposer(renderer);
-  composer.addPass(new RenderPass(scene, cam));
+  // A TV has one pixel per point, so smooth the edges here: the canvas cannot do it for a picture made in passes.
+  composer.renderTarget1.samples = composer.renderTarget2.samples = samples;
+  const scenery = new RenderPass(scene, cam);
+  composer.addPass(scenery);
   // ambient occlusion (contact shadows in corners and where buildings meet the ground): desktop only
   let ao = null;
   if (!low) {
@@ -53,14 +56,25 @@ export async function createComposer(renderer, scene, cam, { low = false } = {})
     } catch (e) { console.warn("ambient occlusion unavailable", e); }
   }
   const bloom = new UnrealBloomPass(new THREE.Vector2(256, 256), 0.55, 0.5, 0.82);
+  // A glint on the river can be a hundred times brighter than white in a single pixel. Uncapped, its glow turns into
+  // a pale square.
+  const bright = bloom.materialHighPassFilter;
+  bright.fragmentShader = bright.fragmentShader.replace("texture2D( tDiffuse, vUv )", "min( texture2D( tDiffuse, vUv ), vec4( 3.0 ) )");
   composer.addPass(bloom); composer.addPass(new OutputPass());
   const finish = new ShaderPass(FinishShader); composer.addPass(finish);
   return {
     composer, bloom, ao, finish,
-    setSize(w, h) { const pr = Math.min(low ? 1 : 1.5, window.devicePixelRatio); composer.setPixelRatio(pr); composer.setSize(w, h);
+    setSize(w, h) { const pr = Math.min(low ? 1 : 1.5, renderer.getPixelRatio()); composer.setPixelRatio(pr); composer.setSize(w, h);
       bloom.resolution.set(w / 2, h / 2); finish.uniforms.resolution.value.set(w * pr, h * pr); ao?.setSize(w * pr, h * pr); },
-    // focus 0..1: how close the camera is (more tilt-shift when zoomed in)
-    render(night, focus = 0.5) { bloom.strength = 0.45 + night * 0.5; finish.uniforms.blur.value = 0.35 + focus * 0.9; composer.render(); },
+    // Preserve small grille and track details near the frame edge. At night
+    // the machinery should keep its silhouette beside a bright work light.
+    render(night, focus = 0.5) { bloom.strength = 0.36 + night * 0.22; finish.uniforms.blur.value = 0.12 + focus * 0.38; composer.render(); },
+    // A close-up has its own lens. The contact shadows are worked out for the map camera, so they wait.
+    renderFrom(lens, night) {
+      const shade = ao?.enabled;
+      scenery.camera = lens; if (ao) ao.enabled = false;
+      try { this.render(night, 0); } finally { scenery.camera = cam; if (ao) ao.enabled = shade; }
+    },
     dropAO() { if (ao) { ao.enabled = false; } },
   };
 }
@@ -72,28 +86,55 @@ const scorchTex = (() => { const c = document.createElement("canvas"); c.width =
   const g = x.createRadialGradient(32, 32, 2, 32, 32, 30); g.addColorStop(0, "rgba(10,8,6,.85)"); g.addColorStop(0.6, "rgba(20,16,12,.45)"); g.addColorStop(1, "rgba(20,16,12,0)");
   x.fillStyle = g; x.fillRect(0, 0, 64, 64); return new THREE.CanvasTexture(c); })();
 
-export function createFX(scene, puff) {
+export function createFX(scene, puff, lean = false) {
   const items = [];                     // {obj, life, max, update(it, dt)}
-  const lights = Array.from({ length: 4 }, () => { const l = new THREE.PointLight(0xffa040, 0, 9, 1.6); scene.add(l); return { l, t: 0 }; });
+  const lights = Array.from({ length: lean ? 2 : 4 }, () => { const l = new THREE.PointLight(0xffa040, 0, 9, 1.6); scene.add(l); return { l, t: 0 }; });
   const debrisGeo = new THREE.BoxGeometry(0.09, 0.09, 0.09), debrisMat = new THREE.MeshStandardMaterial({ color: 0x2a2622, roughness: 0.9 });
   const scorchGeo = new THREE.PlaneGeometry(1, 1);
-  const add = (obj, max, update) => { scene.add(obj); items.push({ obj, life: max, max, update }); };
-  // additive things stay out of the fog (fog would add its own colour to them)
-  const glow = (color, size, opacity = 1) => { const s = new THREE.Sprite(new THREE.SpriteMaterial({ map: glowTex, color, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, opacity, fog: false }));
-    s.scale.setScalar(size); return s; };
-
+  // Keep only a bounded idle cache. A burst may exceed it without dropping
+  // any active effects. Sprites share Three's quad with every other sprite.
+  const sparks = [], lines = [], poolSize = lean ? 32 : 64;
+  let tracerGeo;
+  function add(obj, max, update) {
+    scene.add(obj);
+    items.push({ obj, life: max, max, update });
+  }
+  function glow(color, size) {
+    const s = sparks.pop() || new THREE.Sprite(new THREE.SpriteMaterial({
+      map: glowTex, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, fog: false
+    }));
+    s.material.color.set(color);
+    s.material.opacity = 1;
+    s.scale.setScalar(size);
+    return s;
+  }
+  function release(obj) {
+    scene.remove(obj);
+    if (obj.isSprite) {
+      if (sparks.length < poolSize) sparks.push(obj);
+      else obj.material.dispose();
+    } else if (obj.isGroup) {
+      if (lines.length < poolSize) lines.push(obj);
+      else obj.children[0].material.dispose();
+    } else if (obj.geometry === scorchGeo) obj.material.dispose();
+  }
   function flash(at, strength, color = 0xffa040) {
-    const slot = lights.reduce((a, b) => (a.t < b.t ? a : b)); slot.l.position.copy(at).add(new THREE.Vector3(0, 0.8, 0)); slot.l.color.setHex(color); slot.t = 0.35; slot.peak = strength;
+    let slot = lights[0];
+    for (let i = 1; i < lights.length; i++) if (lights[i].t <= slot.t) slot = lights[i];
+    slot.l.position.copy(at).y += .8;
+    slot.l.color.setHex(color);
+    slot.t = .35;
+    slot.peak = strength;
   }
   let onExplode = null;
   function explode(at, size = 1) {
     onExplode?.(at, size);
     flash(at, 30 * size);
-    const ball = glow(0xffb050, 0.4 * size); ball.position.copy(at).add(new THREE.Vector3(0, 0.4 * size, 0));
+    const ball = glow(0xffb050, 0.4 * size); ball.position.copy(at).y += .4 * size;
     add(ball, 0.5, (it) => { const k = 1 - it.life / it.max; ball.scale.setScalar((0.5 + k * 2.6) * size); ball.material.opacity = 1 - k; ball.material.color.setHSL(0.09 - k * 0.07, 1, 0.6 - k * 0.3); });
     const core = glow(0xffffff, 0.9 * size); core.position.copy(ball.position); add(core, 0.15, (it) => (core.material.opacity = it.life / it.max));
     for (let i = 0; i < Math.round(8 * size); i++) {
-      const d = new THREE.Mesh(debrisGeo, debrisMat); d.position.copy(at).add(new THREE.Vector3(0, 0.3, 0)); d.castShadow = true;
+      const d = new THREE.Mesh(debrisGeo, debrisMat); d.position.copy(at).y += .3; d.castShadow = true;
       const v = new THREE.Vector3((Math.random() - 0.5) * 5, 3 + Math.random() * 4, (Math.random() - 0.5) * 5).multiplyScalar(0.6 + size * 0.4), floor = at.y;
       const spin = new THREE.Vector3(Math.random() * 10, Math.random() * 10, 0);
       add(d, 1.4, (it, dt) => { v.y -= 14 * dt; d.position.addScaledVector(v, dt); d.rotation.x += spin.x * dt; d.rotation.y += spin.y * dt;
@@ -105,19 +146,44 @@ export function createFX(scene, puff) {
     add(sc, 14, (it) => (sc.material.opacity = Math.min(1, it.life / 4)));
   }
   function tracer(from, to, color = 0xffe08a) {
-    const dir = to.clone().sub(from), len = dir.length(), g = new THREE.Group();
-    const line = new THREE.Mesh(new THREE.CylinderGeometry(0.018, 0.018, 1, 4), new THREE.MeshBasicMaterial({ color, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, fog: false }));
-    line.rotation.x = Math.PI / 2; g.add(line); g.position.copy(from); g.lookAt(to);
-    const seg = Math.min(0.7, len * 0.4); line.scale.y = seg;
-    const muzzle = glow(color, 0.35); muzzle.position.copy(from); scene.add(muzzle); items.push({ obj: muzzle, life: 0.06, max: 0.06 });
-    add(g, Math.max(0.05, len / 30), (it) => { const k = 1 - it.life / it.max; line.position.z = k * (len - seg) + seg / 2; });
-    setTimeout(() => { const sp = glow(color, 0.25); sp.position.copy(to); scene.add(sp); items.push({ obj: sp, life: 0.08, max: 0.08 }); }, (len / 30) * 1000);
+    const len = from.distanceTo(to);
+    let g = lines.pop();
+    if (!g) {
+      tracerGeo ??= new THREE.CylinderGeometry(.018, .018, 1, 4);
+      const mesh = new THREE.Mesh(tracerGeo, new THREE.MeshBasicMaterial({
+        transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, fog: false
+      }));
+      mesh.rotation.x = Math.PI / 2;
+      g = new THREE.Group();
+      g.add(mesh);
+    }
+    const line = g.children[0], seg = Math.min(.7, len * .4);
+    line.material.color.set(color);
+    line.position.z = 0;
+    line.scale.y = seg;
+    g.position.copy(from);
+    g.lookAt(to);
+    const muzzle = glow(color, .35);
+    muzzle.position.copy(from);
+    add(muzzle, .06);
+    add(g, Math.max(.05, len / 30), it => {
+      line.position.z = (1 - it.life / it.max) * (len - seg) + seg / 2;
+    });
+    setTimeout(() => {
+      const impact = glow(color, .25);
+      impact.position.copy(to);
+      add(impact, .08);
+    }, (len / 30) * 1000);
   }
   function shell(from, to, onHit) {
     const s = glow(0xffd27a, 0.3), mid = from.clone().lerp(to, 0.5); mid.y += from.distanceTo(to) * 0.25;
     s.position.copy(from); flash(from, 12, 0xffd27a);
-    add(s, 0.55, (it) => { const k = 1 - it.life / it.max, a = from.clone().lerp(mid, k), b = mid.clone().lerp(to, k); s.position.copy(a.lerp(b, k));
-      if (Math.random() < 0.6) puff(s.position.clone(), 0xc8c0b0, 0.25, 0.1); if (it.life <= 0.02 && !it.done) { it.done = true; explode(to, 0.7); onHit && onHit(); } });
+    const arc = new THREE.Vector3();
+    add(s, 0.55, (it) => {
+      const k = 1 - it.life / it.max;
+      arc.lerpVectors(mid, to, k);
+      s.position.lerpVectors(from, mid, k).lerp(arc, k);
+      if (Math.random() < 0.6) puff(s.position, 0xc8c0b0, 0.25, 0.1); if (it.life <= 0.02 && !it.done) { it.done = true; explode(to, 0.7); onHit && onHit(); } });
   }
   function flare(at, color = 0x7fe35c) {
     const f = glow(color, 0.5); f.position.copy(at); const v = new THREE.Vector3((Math.random() - 0.5) * 1.5, 7, (Math.random() - 0.5) * 1.5);
@@ -126,9 +192,30 @@ export function createFX(scene, puff) {
         add(p, 0.9, (jt, dt2) => { pv.y -= 4 * dt2; p.position.addScaledVector(pv, dt2); p.material.opacity = jt.life / jt.max; }); } } });
   }
   function update(dt) {
-    for (const s of lights) { s.t = Math.max(0, s.t - dt); s.l.intensity = s.t > 0 ? (s.peak || 20) * (s.t / 0.35) ** 2 : 0; }
-    for (let i = items.length - 1; i >= 0; i--) { const it = items[i]; it.life -= dt; it.update && it.update(it, dt);
-      if (it.life <= 0) { scene.remove(it.obj); it.obj.traverse?.((o) => { if (o.material && o.material !== debrisMat) o.material.dispose(); if (o.geometry && o.geometry !== debrisGeo && o.geometry !== scorchGeo) o.geometry.dispose(); }); items.splice(i, 1); } }
+    for (let i = 0; i < lights.length; i++) {
+      const s = lights[i];
+      s.t = Math.max(0, s.t - dt);
+      s.l.intensity = s.t > 0 ? (s.peak || 20) * (s.t / .35) ** 2 : 0;
+    }
+    let firstExpired = -1;
+    for (let i = items.length - 1; i >= 0; i--) {
+      const it = items[i];
+      it.life -= dt;
+      it.update?.(it, dt);
+      if (it.life <= 0) {
+        release(it.obj);
+        items[i] = null;
+        firstExpired = i;
+      }
+    }
+    // Compact once per burst, retaining particles just spawned by a flare.
+    if (firstExpired !== -1) {
+      let write = firstExpired;
+      for (let i = firstExpired + 1; i < items.length; i++) {
+        if (items[i]) items[write++] = items[i];
+      }
+      items.length = write;
+    }
   }
   return { explode, tracer, shell, flare, flash, update, set onExplode(f) { onExplode = f; } };
 }

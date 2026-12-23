@@ -41,18 +41,26 @@ class MergeFacts:
     paths: tuple[str, ...] = ()              # project's path limit in its own repo (a shared repo, e.g. infra)
     files: tuple[str, ...] = ()              # paths the PR touches
     owner_only_labels: tuple[str, ...] = OWNER_ONLY_LABELS   # merge.owner_only_labels: PRs only the owner merges
+    public_repo: str = ""                    # the project's public copy (repo name): publish PRs (shipops-publish/...) only
+    steward: bool = False                    # the steward's session: the owner's own `merge N` also covers PRs in a lab
+                                             # repo that another bot opened (any branch), never the release word
+    release_pr: str = ""                     # the version this PR belongs to (version PR "Release X" / its deploy PR):
+                                             # the owner's `release X` covers it, like `merge N` (one word per release)
 
 
-OWNER_CMD_RE = re.compile(r"^\s*(?:(?:ok|okay|yes|yep|go|please)[,!.]?\s+)*(merge|release|publish|run)\s+(.{1,70}?)"
+RELEASE_WINDOW_S = 3600                 # a `release X` covers that release's PRs for an hour (build + deploy take ~15 min)
+
+
+OWNER_CMD_RE = re.compile(r"^\s*(?:(?:ok|okay|yes|yep|go|please)[,!.]?\s+)*(merge|release|publish|run)\s+(.{1,2000}?)"
                           r"(?:\s+please)?\s*[.!]?\s*$", re.I)
 
 
 def owner_command(text: str) -> tuple[str, str] | None:
     """Pure: (verb, argument) when the WHOLE message is an owner command ("merge 1", "merge #3 and 4",
-    "release 1.2.0", "publish survival", "run retire pitops --yes" for the steward, optionally "please ..."). A longer message that merely mentions the words, a
+    "release 1.2.0", "publish garden", "run retire smoker --yes" for the steward, optionally "please ..."). A longer message that merely mentions the words, a
     ShipOps note typed into the session, or pasted text never counts."""
     t = (text or "").strip()
-    if len(t) > 80 or "\n" in t or t.lower().startswith("shipops note") or "<pasted_content" in t:
+    if len(t) > (2020 if t.lower().lstrip().startswith(("run ", "ok run", "yes run", "please run")) else 80) or "\n" in t or t.lower().startswith("shipops note") or "<pasted_content" in t:
         return None
     m = OWNER_CMD_RE.match(t)
     return (m.group(1).lower(), m.group(2).strip()) if m else None
@@ -73,14 +81,24 @@ def check_merge(f: MergeFacts) -> list[str]:
     problems: list[str] = []
     now = f.now or time.time()
     recent = [p for p in f.prompts if now - p["ts"] <= f.prompt_window_s]
-    if not any(f.number in prompt_numbers(p["text"]) for p in recent):
+    release_window = [p for p in f.prompts if now - p["ts"] <= RELEASE_WINDOW_S]
+    said_release = bool(f.release_pr) and any(owner_command(p["text"]) in (("release", f.release_pr), ("release", "v" + f.release_pr))
+                                              for p in release_window)
+    if not said_release and not any(f.number in prompt_numbers(p["text"]) for p in recent):
         problems.append(f"Unable to merge #{f.number}. The owner has not sent `merge {f.number}` in this session in the "
                         f"last {f.prompt_window_s // 60} minutes. The command counts only as a message of its own: "
                         f"ask the owner to send `merge {f.number}` alone.")
     head_ref = (f.pr.get("head") or {}).get("ref", "")
-    if f.repo not in (f.project_repo, *f.lab_repos):
-        problems.append(f"{f.repo} is not this project's repo or a lab repo")
-    if not head_ref.startswith(f"shipops/{f.project}/"):
+    public = bool(f.public_repo) and f.repo == f.public_repo and f.repo != f.project_repo
+    if f.repo not in (f.project_repo, *f.lab_repos) and not public:
+        problems.append(f"{f.repo} is not this project's repo, its public copy or a lab repo")
+    if public:
+        if not head_ref.startswith("shipops-publish/"):
+            problems.append(f"branch {head_ref!r} is not a ShipOps publish branch (shipops-publish/...): only publish PRs merge into the public copy")
+    elif f.steward and f.repo in f.lab_repos and f.repo != f.project_repo and not head_ref.startswith("shipops/"):
+        if not any(f.number in prompt_numbers(p["text"]) for p in recent):
+            problems.append(f"{f.repo}#{f.number} is another bot's PR: only the owner's own `merge {f.number}` covers it")
+    elif not head_ref.startswith(f"shipops/{f.project}/"):
         problems.append(f"branch {head_ref!r} is not shipops/{f.project}/... (not this project's PR)")
     if f.paths and f.repo == f.project_repo:
         outside = [x for x in f.files if not any(x == p.rstrip("/") or x.startswith(p if p.endswith("/") or "*" not in p else p.split("*")[0]) for p in f.paths)]

@@ -24,7 +24,7 @@ ENV DEBIAN_FRONTEND=noninteractive PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CH
     HOME=/data SHIPOPS_VERSION=${SHIPOPS_VERSION}
 
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates curl git openssh-client openssh-server rsync \
+ && apt-get install -y --no-install-recommends ca-certificates curl git openssh-client openssh-server openssl rsync \
       python3 python3-venv tini \
  && cd /tmp \
  && curl -fsSLo gh.tgz "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_amd64.tar.gz" \

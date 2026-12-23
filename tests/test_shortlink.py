@@ -71,12 +71,12 @@ def test_onboarding_script_merges_into_existing_claude_json(tmp_path, monkeypatc
     from shipops import session
     home = tmp_path / "home"; home.mkdir()
     (home / ".claude.json").write_text(json.dumps({"oauthAccount": {"emailAddress": "x"}, "theme": "light"}))
-    script = session.onboarding_script("hello-shipops")
+    script = session.onboarding_script("hello-app")
     subprocess.run(["bash", "-c", script], check=True, env={"HOME": str(home), "PATH": "/usr/bin:/bin"})
     d = json.loads((home / ".claude.json").read_text())
     assert d["oauthAccount"] == {"emailAddress": "x"}          # the login is kept
     assert d["theme"] == "light" and d["hasCompletedOnboarding"] is True   # an existing choice is kept
     assert d["fullscreenUpsellSeenCount"] >= 99
-    pr = d["projects"][str(home / "shipops" / "hello-shipops")]
+    pr = d["projects"][str(home / "shipops" / "hello-app")]
     assert pr["hasTrustDialogAccepted"] is True and pr["hasCompletedProjectOnboarding"] is True
     assert oct((home / ".claude.json").stat().st_mode & 0o777) == "0o600"

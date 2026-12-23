@@ -60,6 +60,22 @@ class KV:
             return None
         return {k for k in (custom.get("keys") or "").split(",") if k}
 
+    def key_names(self, path: str) -> set[str]:
+        """The key names at a path from its current version (values are read by Vault but never kept or shown)."""
+        mount, sub = self._split(path)
+        data = self._call("GET", f"/v1/{mount}/data/{sub}") or {}
+        return set(((data.get("data") or {}).get("data") or {}).keys())
+
+    def adopt(self, path: str) -> set[str]:
+        """Mark a path written by hand as ShipOps-managed (custom metadata: its key names). Returns the key names."""
+        names = self.key_names(path)
+        if not names:
+            raise VaultError(f"nothing at {path} to adopt")
+        mount, sub = self._split(path)
+        self._call("POST", f"/v1/{mount}/metadata/{sub}",
+                   {"custom_metadata": {"keys": ",".join(sorted(names)), "managed_by": "shipops"}})
+        return names
+
     def add(self, path: str, values: dict[str, str], existing: set[str]) -> None:
         """Create the path, or merge-patch in keys that are not there yet. Never touches existing keys."""
         clash = set(values) & existing
@@ -110,4 +126,8 @@ def plan(spec: projectspec.ProjectSpec, existing: set[str] | None) -> dict[str, 
 
 def generated_values(spec: projectspec.ProjectSpec, keys: list[str]) -> dict[str, str]:
     by_key = {s.key: s for s in spec.secrets}
-    return {k: pysecrets.token_urlsafe(by_key[k].length)[: by_key[k].length] for k in keys}
+    def one(sp):
+        if sp.encoding == "hex":
+            return pysecrets.token_hex((sp.length + 1) // 2)[: sp.length]
+        return pysecrets.token_urlsafe(sp.length)[: sp.length]
+    return {k: one(by_key[k]) for k in keys}

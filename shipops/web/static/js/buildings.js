@@ -2,6 +2,8 @@
 // glass that reflects the sky, a few blinds) plus a matching emissive map, so single windows light up at night.
 // Each builder returns the "lit" material; war3d drives its emissiveIntensity (cold = dark, active = bright).
 import * as THREE from "/static/vendor/three.module.min.js";
+import { supplyLamp } from "/static/js/supply.js";
+import { baseOffline } from "/static/js/operations.js";
 import { mergeGeometries } from "/static/vendor/three-addons/utils/BufferGeometryUtils.js";
 
 const mat = (color, extra = {}) => new THREE.MeshStandardMaterial({ color, roughness: 0.8, metalness: 0.1, ...extra });
@@ -257,7 +259,7 @@ export async function addEnvironment(renderer, scene) {
   } catch (e) { console.warn("environment map unavailable", e); }
 }
 
-// --- site kit: construction site, tower crane, token silo, warning beacon, team flag ------------------------------
+// Shared geometry helpers for the map.
 // Real geometry (merged per material), no wireframes or see-through stand-ins.
 const Y = new THREE.Vector3(0, 1, 0);
 const part = (geo, x = 0, y = 0, z = 0, ry = 0) => { if (ry) geo.rotateY(ry); geo.translate(x, y, z); return geo; };
@@ -285,140 +287,418 @@ function profile(pts, width, color) {
   const s = new THREE.Shape(); pts.forEach(([z, y], i) => (i ? s.lineTo(z, y) : s.moveTo(z, y))); s.closePath();
   const g = new THREE.ExtrudeGeometry(s, { depth: width, bevelEnabled: false }); g.rotateY(-Math.PI / 2); g.translate(width / 2, 0, 0); return paint(g, color);
 }
-const VC = { flat: new THREE.MeshStandardMaterial({ vertexColors: true, flatShading: true, roughness: 0.82, metalness: 0.08 }),
-  smooth: new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.8, metalness: 0.1 }) };
+const VC = { flat: new THREE.MeshStandardMaterial({ name: "Site kit", vertexColors: true, flatShading: true, roughness: 0.82, metalness: 0.08 }),
+  smooth: new THREE.MeshStandardMaterial({ name: "Site kit", vertexColors: true, roughness: 0.8, metalness: 0.1 }) };
 const vcMesh = (geos, { smooth = false, shadow = true } = {}) => { const m = new THREE.Mesh(mergeGeometries(geos.map((g) => (g.index ? g.toNonIndexed() : g))), smooth ? VC.smooth : VC.flat); m.castShadow = shadow; m.receiveShadow = true; return m; };
 export const kit = { part, bx, bar, V, solid, paint, pb, pcyl, pbar, profile, vcMesh, VC, merge: (geos) => mergeGeometries(geos.map((g) => (g.index ? g.toNonIndexed() : g))) };
 
-const SITE = {
-  tube: mat(0x8e959a, { metalness: 0.55, roughness: 0.45 }), plank: mat(0xa5855a, { roughness: 0.95 }), net: mat(0x4f6b45, { roughness: 1, side: THREE.DoubleSide }),
-  crane: mat(0xd29a1c, { metalness: 0.3, roughness: 0.55 }), dark: mat(0x2c3034, { metalness: 0.4, roughness: 0.6 }), concrete: mat(0x9a9a92, { roughness: 0.95 }),
-  brick: mat(0x9a5a42, { roughness: 0.95 }), sand: mat(0xc2a878, { roughness: 1 }), steel: mat(0x6b7178, { metalness: 0.7, roughness: 0.4 }),
+// Match the top of the ground floor and the highest fitting in Blender metres.
+// The deck splits over the first roof, leaving the upper assemblies exposed.
+const courses = {
+  Hydro:[5.186,6.83], Archive:[5.26,6.06], Command:[3.32,7.42],
+  Observatory:[2.90,7.36], Hangar:[3.11,7.40],
 };
 
-// Scaffolding around a footprint (w x d), one mesh set per lift so it can follow the building as it rises.
-// setHeight(h): show the lifts up to just above the current top of the walls.
-export function scaffolding(w, d, fullH) {
-  const g = new THREE.Group(), L = 0.8, lifts = Math.max(2, Math.ceil((fullH + 0.3) / L)), hw = w / 2 + 0.28, hd = d / 2 + 0.28;
-  const ring = [];                          // standards around the perimeter, about one per unit
-  const nx = Math.max(2, Math.round((2 * hw) / 1.0)), nz = Math.max(2, Math.round((2 * hd) / 1.0));
-  for (let i = 0; i <= nx; i++) { ring.push([-hw + (2 * hw * i) / nx, hd]); }
-  for (let i = 1; i <= nz; i++) { ring.push([hw, hd - (2 * hd * i) / nz]); }
-  for (let i = 1; i <= nx; i++) { ring.push([hw - (2 * hw * i) / nx, -hd]); }
-  for (let i = 1; i < nz; i++) { ring.push([-hw, -hd + (2 * hd * i) / nz]); }
-  const levels = [];
-  for (let k = 0; k < lifts; k++) {
-    const y0 = k * L, y1 = y0 + L, tubes = [], planks = [], nets = [];
-    ring.forEach(([x, z], i) => {
-      const [x2, z2] = ring[(i + 1) % ring.length];
-      tubes.push(bar(V(x, y0, z), V(x, y1 + (k === lifts - 1 ? 0.35 : 0), z), 0.06));          // standard
-      tubes.push(bar(V(x, y1, z), V(x2, y1, z2), 0.045));                                     // ledger
-      tubes.push(bar(V(x, y1 - 0.42, z), V(x2, y1 - 0.42, z2), 0.035));                       // guard rail
-      if ((i + k) % 3 === 0) tubes.push(bar(V(x, y0, z), V(x2, y1, z2), 0.035));              // brace
-      const mx = (x + x2) / 2, mz = (z + z2) / 2, len = Math.hypot(x2 - x, z2 - z), along = Math.abs(x2 - x) > Math.abs(z2 - z);
-      const inx = -Math.sign(mx) * (along ? 0 : 0.14), inz = -Math.sign(mz) * (along ? 0.14 : 0);
-      planks.push(bx(along ? len : 0.3, 0.04, along ? 0.3 : len, mx + inx, y1 - 0.75, mz + inz));   // deck boards on the inside
-      if (k > 0 && (i * 7 + k * 3) % 6 === 0) nets.push(bx(along ? len - 0.08 : 0.012, L - 0.1, along ? 0.012 : len - 0.08, mx, y0 + L / 2, mz));   // debris netting on some bays
-    });
-    const lv = new THREE.Group(); lv.add(solid(tubes, SITE.tube), solid(planks, SITE.plank)); if (nets.length) lv.add(solid(nets, SITE.net));
-    lv.userData.y0 = y0; g.add(lv); levels.push(lv);
+export function constructionFrame(models, body, lamp, role, initial) {
+  const [floor, roof] = courses[role];
+  const plane = new THREE.Plane(new THREE.Vector3(0,-1,0),0);
+  const planes = [plane], materials = new Map(), originals = [];
+  // Each site has one moving cut. Never change a material on the shared
+  // catalogue. Layers exclude hidden roof geometry from the GTAO depth pass.
+  body.traverse(o => {
+    if (!o.isMesh) return;
+    const source = o.material;
+    let cut = materials.get(source);
+    if (!cut) {
+      cut = source === lamp ? lamp : source.clone();
+      // A partially installed room is visible from inside and outside.
+      if (cut !== lamp) cut.side = THREE.DoubleSide;
+      cut.clippingPlanes = planes;
+      cut.clipShadows = true;
+      cut.needsUpdate = true;
+      materials.set(source, cut);
+    }
+    originals.push({o, source, mask:o.layers.mask});
+    o.layers.set(1);
+    o.material = cut;
+  });
+  const variants = [];
+  for (const model of [models.frame, models.frameHero]) {
+    if (!model) continue;
+    const root = model.scene.clone(true);
+    const get = name => root.getObjectByName(name);
+    variants.push({root, left:get("LeftDeck"), right:get("RightDeck"),
+      posts:get("Columns"), top:get("Trusses")});
+    root.visible = false;
+    body.add(root);
   }
-  return { group: g, setHeight(h) { for (const lv of levels) lv.visible = lv.userData.y0 < h + 0.25; } };
+  let current, progress = initial;
+  const smooth = THREE.MathUtils.smoothstep;
+  return {
+    plane, target:initial, height:0, shell:false,
+    get progress() { return progress; },
+    update(detail, dt, ground, scale) {
+      const rig = variants[detail] || variants[0];
+      if (rig !== current) {
+        if (current) current.root.visible = false;
+        current = rig;
+      }
+      // Interpolate only between reported positions, in either direction.
+      // The first snapshot and a resumed stream never invent intervening work.
+      progress += THREE.MathUtils.clamp(this.target - progress, -dt*36, dt*36);
+      const poured = floor * smooth(progress, 27, 46);
+      const cut = poured + (roof - floor) * smooth(progress, 50, 60);
+      const width = 1 - smooth(progress, 46, 50);
+      // Match the jack stroke to this design. As the deck advances, its
+      // posts telescope into their shoes without lowering the upper chord.
+      const reach = (floor - .35) * smooth(progress, 0, 27) * (1 - smooth(progress, 27, 46));
+      const cap = smooth(reach, 0, 2.4);
+      const rise = (reach - .79*cap)/4.2;
+      rig.root.visible = width > 0;
+      rig.left.position.y = rig.right.position.y = poured;
+      rig.left.scale.x = rig.right.scale.x = width;
+      rig.posts.visible = rig.top.visible = rise > 0;
+      rig.posts.position.y = poured + .35;
+      rig.posts.scale.y = rise;
+      rig.top.position.y = rig.posts.position.y + 4.2*rise;
+      rig.top.scale.y = cap;
+      this.shell = cut > 0;
+      // Keep the scaffold at its last lift while the shutters withdraw.
+      this.height = Math.max(cut, rig.top.position.y + .79*cap);
+      plane.constant = ground + cut*scale;
+      return progress === 60;
+    },
+    dispose() {
+      for (const rig of variants) body.remove(rig.root);
+      for (const {o, source, mask} of originals) {
+        o.material = source;
+        o.layers.mask = mask;
+      }
+      for (const mat of materials.values()) if (mat !== lamp) mat.dispose();
+      lamp.clippingPlanes = null;
+      lamp.clipShadows = false;
+      lamp.needsUpdate = true;
+    },
+  };
 }
 
-// materials waiting on the pad while a base is being built: brick pallets, a beam stack, a sand heap, a cable drum
-export function siteMaterials(rng) {
-  const g = new THREE.Group(), bricks = [], wood = [], steel = [];
-  for (const [x, z] of [[-1.9, 1.75], [-1.25, 1.8]]) { wood.push(bx(0.5, 0.06, 0.4, x, 0.09, z)); for (let k = 0; k < 2 + Math.floor(rng() * 2); k++) bricks.push(bx(0.44, 0.14, 0.34, x, 0.19 + k * 0.145, z, (rng() - 0.5) * 0.08)); }
-  for (let k = 0; k < 5; k++) steel.push(bx(1.5, 0.07, 0.07, 1.3, 0.1 + Math.floor(k / 3) * 0.075, 1.75 + (k % 3) * 0.09, 0.06));
-  wood.push(bx(0.08, 0.06, 0.4, 0.8, 0.07, 1.84), bx(0.08, 0.06, 0.4, 1.8, 0.07, 1.84));
-  g.add(solid(bricks, SITE.brick), solid(wood, SITE.plank), solid(steel, SITE.steel));
-  const heap = new THREE.Mesh(new THREE.ConeGeometry(0.45, 0.34, 9), SITE.sand); heap.position.set(2.05, 0.2, 0.9); heap.castShadow = heap.receiveShadow = true; g.add(heap);
-  const drum = new THREE.Mesh(new THREE.CylinderGeometry(0.2, 0.2, 0.24, 14), SITE.plank); drum.rotation.z = Math.PI / 2; drum.position.set(-2.1, 0.25, 0.7); drum.castShadow = true; g.add(drum);
-  return g;
+// The five Blender assemblies share the apron origin. Keep the per-project
+// instruments independent, but share geometry, finishes and animation clips.
+// Close-up and mid-distance views use the same clock and instrument state.
+export function projectSite(models, name) {
+  const group = new THREE.Group(), lamps = {}, variants = [];
+  let hash = 0;
+  for (let i = 0; i < name.length; i++) hash = (hash * 31 + name.charCodeAt(i)) >>> 0;
+  const phase = hash % 997 / 997;
+  let liftPhase = phase;
+  for (const model of [models.infrastructure, models.infrastructureHero]) {
+    if (!model) continue;
+    const root = model.scene.clone(true);
+    root.traverse(o => {
+      const key = o.material?.name;
+      if (key === "Alarm" || key === "Attention" || key === "Use" || key === "Obstacle") {
+        o.material = lamps[key] ??= o.material.clone();
+      }
+    });
+    const part = key => root.getObjectByName(key);
+    const crane = part("Crane"), scaffold = part("Scaffold");
+    const mixer = new THREE.AnimationMixer(crane);
+    const clip = THREE.AnimationClip.findByName(model.clips, "lift");
+    const lift = mixer.clipAction(clip).play();
+    const lens = part("Lens"), mast = part("Mast"), fill = part("Fill"), lid = part("Lid");
+    const height = lens.position.y - .408;
+    const decks = [part("Deck0"), part("Deck1"), part("Deck2")];
+    root.visible = crane.visible = scaffold.visible = fill.visible = false;
+    group.add(root);
+    variants.push({ root, crane, scaffold, decks, mixer, lift, duration: clip.duration,
+      lens, mast, height, fill, lid });
+  }
+
+  let current, open = 0, raise = 0, warning = false, waiting = false, level = 0, offline = false;
+  const clamp = THREE.MathUtils.clamp;
+  return { group,
+    sync(p, maximum, decision) {
+      if (!variants.length) return;
+      waiting = !!decision;
+      const dark = baseOffline(p);
+      if (dark !== offline) {
+        offline = dark;
+        lamps.Use.emissiveIntensity = dark ? 0 : 2;
+      }
+      const cut = p.login === "needs_login" || p.login === "wrong_auth";
+      const signal = cut ? 0xff3b2c : supplyLamp(p);
+      warning = !!signal || p.login === "renew_soon";
+      lamps.Alarm.emissive.setHex(signal || 0xffae19);
+      lamps.Alarm.color.setHex(0x441406);
+      lamps.Use.emissive.setHex(p.provider === "local" ? 0x4da6e8 : 0xffb84a);
+      lamps.Use.color.setHex(0x181a1b);
+      level = p.tokens > 0 ? Math.max(.03, p.tokens / maximum) : 0;
+    },
+    delivery(progress) {
+      if (lamps.Use && !offline) lamps.Use.emissiveIntensity = 2 + 2 * Math.sin(progress * Math.PI);
+    },
+    cancelDelivery() {
+      if (lamps.Use) lamps.Use.emissiveIntensity = offline ? 0 : 2;
+    },
+    antenna(out) { (current || variants[0]).lens.getWorldPosition(out); },
+    update(detail, building, height, t, dt, signal, halted = false) {
+      if (signal != null) {
+        warning = !!signal;
+        if (signal) lamps.Alarm.emissive.setHex(signal);
+      }
+      const rig = variants[detail] || variants[0];
+      if (!rig) return;
+      if (current !== rig) {
+        if (current) current.root.visible = false;
+        current = rig;
+        rig.root.visible = true;
+      }
+      const lifting = building && !offline && !halted;
+      rig.crane.visible = rig.scaffold.visible = building;
+      if (building) {
+        // Both detail levels sample the same lift. Never catch up missed
+        // time after a stop or a feed gap with a suspended load.
+        if (lifting) liftPhase = (liftPhase + dt / rig.duration) % 1;
+        if (rig.sample !== liftPhase) {
+          rig.sample = liftPhase;
+          rig.lift.time = liftPhase * rig.duration;
+          rig.mixer.update(0);
+        }
+        lamps.Obstacle.emissiveIntensity = offline ? 0 : Math.sin((t + phase) * 3) > 0 ? 2.5 : .3;
+        for (let k = 0; k < rig.decks.length; k++) {
+          const deck = rig.decks[k];
+          const rise = clamp((height + .25 - deck.position.y) * 4, 0, 1);
+          deck.visible = rise > 0;
+          if (rise) deck.scale.y = rise;
+        }
+      }
+      rig.fill.visible = level > 0;
+      if (level) rig.fill.scale.y = level;
+      open = clamp(open + dt * (waiting ? 1.5 : -1.5), 0, 1);
+      rig.lid.rotation.x = Math.PI / 2 - 1.85 * open * open * (3 - 2 * open);
+      lamps.Attention.emissiveIntensity = open * (1.8 + .75 * Math.sin(3 * t));
+      raise = clamp(raise + dt * (warning ? 1.6 : -1.6), 0, 1);
+      rig.lens.position.y = .408 + rig.height * raise;
+      rig.mast.scale.y = (rig.lens.position.y - rig.mast.position.y) / 1.69;
+      lamps.Alarm.emissiveIntensity = warning ? (Math.sin(t * 6) > 0 ? 3.2 : .15) : 0;
+      return lifting;
+    },
+    dispose() {
+      for (const rig of variants) rig.mixer.stopAllAction();
+      for (const lamp of Object.values(lamps)) lamp.dispose();
+    },
+  };
 }
 
-// Tower crane: lattice mast, slewing jib and counter-jib with ballast, apex with tie rods, cab, trolley and hook.
-export function towerCrane(H = 6.4) {
-  const g = new THREE.Group(), s = 0.19, mastG = [bx(0.9, 0.16, 0.9, 0, 0.08, 0)];
-  for (const [x, z] of [[-s, -s], [s, -s], [s, s], [-s, s]]) mastG.push(bar(V(x, 0.1, z), V(x, H, z), 0.055));
-  const bays = Math.round(H / 0.42);
-  for (let k = 0; k < bays; k++) { const y0 = 0.16 + (k * (H - 0.16)) / bays, y1 = 0.16 + ((k + 1) * (H - 0.16)) / bays, f = k % 2 ? 1 : -1;
-    mastG.push(bar(V(-s * f, y0, s), V(s * f, y1, s), 0.03), bar(V(s, y0, -s * f), V(s, y1, s * f), 0.03), bar(V(s * f, y0, -s), V(-s * f, y1, -s), 0.03), bar(V(-s, y0, s * f), V(-s, y1, -s * f), 0.03));
-    mastG.push(bar(V(-s, y1, s), V(s, y1, s), 0.03), bar(V(s, y1, s), V(s, y1, -s), 0.03), bar(V(s, y1, -s), V(-s, y1, -s), 0.03), bar(V(-s, y1, -s), V(-s, y1, s), 0.03)); }
-  g.add(solid(mastG, SITE.crane));
-  const base = new THREE.Mesh(new THREE.BoxGeometry(1.3, 0.14, 1.3), SITE.concrete); base.position.y = 0.05; base.receiveShadow = true; g.add(base);
-  const slew = new THREE.Group(); slew.position.y = H; g.add(slew);
-  const JL = 4.9, CL = 1.6, top = 0.95, jibG = [bx(0.5, 0.12, 0.5, 0, 0.06, 0)];
-  // jib: triangular truss (two bottom chords, one top chord), counter-jib: flat frame
-  jibG.push(bar(V(0.2, 0.12, 0.13), V(JL, 0.12, 0.13), 0.05), bar(V(0.2, 0.12, -0.13), V(JL, 0.12, -0.13), 0.05), bar(V(0.2, 0.42, 0), V(JL - 0.3, 0.42, 0), 0.05));
-  const nb = 12; for (let k = 0; k < nb; k++) { const x0 = 0.2 + (k * (JL - 0.5)) / nb, x1 = 0.2 + ((k + 1) * (JL - 0.5)) / nb, xm = (x0 + x1) / 2;
-    jibG.push(bar(V(x0, 0.12, 0.13), V(xm, 0.42, 0), 0.026), bar(V(xm, 0.42, 0), V(x1, 0.12, 0.13), 0.026), bar(V(x0, 0.12, -0.13), V(xm, 0.42, 0), 0.026), bar(V(xm, 0.42, 0), V(x1, 0.12, -0.13), 0.026), bar(V(x0, 0.12, 0.13), V(x0, 0.12, -0.13), 0.026)); }
-  jibG.push(bar(V(-CL, 0.12, 0.13), V(0, 0.12, 0.13), 0.05), bar(V(-CL, 0.12, -0.13), V(0, 0.12, -0.13), 0.05));
-  for (let k = 0; k <= 4; k++) jibG.push(bar(V((-CL * k) / 4, 0.12, 0.13), V((-CL * k) / 4, 0.12, -0.13), 0.03));
-  for (const z of [0.1, -0.1]) jibG.push(bar(V(0, 0.1, z), V(0, top, 0), 0.05));                 // apex (cat head)
-  slew.add(solid(jibG, SITE.crane));
-  slew.add(solid([bar(V(0, top, 0), V(JL * 0.62, 0.44, 0), 0.02), bar(V(0, top, 0), V(-CL + 0.15, 0.16, 0), 0.02)], SITE.dark, false));   // tie rods
-  slew.add(solid([bx(0.5, 0.42, 0.44, -CL + 0.3, 0.0, 0), bx(0.2, 0.36, 0.44, -CL + 0.72, 0.0, 0)], SITE.concrete));                       // ballast
-  slew.add(solid([bx(0.36, 0.34, 0.34, 0.28, -0.2, 0.3)], mat(0xd8d4c8, { roughness: 0.6 })));                                             // cab
-  slew.add(solid([bx(0.3, 0.16, 0.02, 0.28, -0.14, 0.475), bx(0.02, 0.16, 0.26, 0.465, -0.14, 0.3)], mat(0x2d4250, { metalness: 0.8, roughness: 0.15 }), false));
-  const trolley = new THREE.Group(); trolley.position.x = 3; slew.add(trolley);
-  trolley.add(solid([bx(0.3, 0.07, 0.34, 0, 0.07, 0)], SITE.dark));
-  const cable = new THREE.Mesh(new THREE.BoxGeometry(0.018, 1, 0.018), SITE.dark); trolley.add(cable);
-  const hook = new THREE.Group(); trolley.add(hook);
-  hook.add(solid([bx(0.14, 0.16, 0.1, 0, 0.0, 0)], SITE.crane));
-  hook.add(solid([bar(V(0, -0.08, 0), V(0.3, -0.42, 0.22), 0.012), bar(V(0, -0.08, 0), V(-0.3, -0.42, 0.22), 0.012), bar(V(0, -0.08, 0), V(0.3, -0.42, -0.22), 0.012), bar(V(0, -0.08, 0), V(-0.3, -0.42, -0.22), 0.012)], SITE.dark, false));
-  hook.add(solid([bx(0.7, 0.09, 0.5, 0, -0.47, 0), bx(0.62, 0.2, 0.42, 0, -0.33, 0)], SITE.concrete));
-  const lampM = new THREE.MeshStandardMaterial({ color: 0x330000, emissive: 0xff3020, emissiveIntensity: 2 });
-  const lamp = new THREE.Mesh(new THREE.SphereGeometry(0.06, 6, 4), lampM); lamp.position.set(0, top + 0.06, 0); slew.add(lamp);
-  const anim = (t) => {   // slew between the yard and the roof, trolley in and out, hook lifting and lowering
-    slew.rotation.y = 0.9 + Math.sin(t * 0.25) * 1.1; trolley.position.x = 2.4 + Math.sin(t * 0.18) * 1.6;
-    const drop = 2.6 + Math.sin(t * 0.4) * 1.9; cable.scale.y = drop; cable.position.y = -drop / 2; hook.position.y = -drop;
-    lampM.emissiveIntensity = Math.sin(t * 3) > 0 ? 2.5 : 0.3; };
-  return { group: g, anim };
+// Each gate serves one zone. Keep separate records of unresolved projects
+// so a green build in another project cannot reset this wall.
+export function gateDefence(models, portal, wallX) {
+  const damaged = new Set(), lamps = {}, rigs = [];
+  for (const model of [models.defence, models.defenceHero]) {
+    if (!model) continue;
+    const root = model.scene.clone(true);
+    // The portal is built at half scale. Its accessories use map units.
+    root.scale.setScalar(2);
+    portal.add(root);
+    root.traverse(o => {
+      const key = o.material?.name;
+      if (key === "Interlock lamp" || key === "Fault lens" || key === "Hot seam" || key === "Weld") {
+        o.material = lamps[key] ??= o.material.clone();
+      }
+    });
+    const part = name => root.getObjectByName(name);
+    part("WallRail").position.x = wallX;
+    const car = part("Carriage"), arc = part("Arc"), scar = part("Damage");
+    arc.visible = scar.visible = root.visible = false;
+    rigs.push({root, arc, scar, car, home:car.position.x, yaw:part("Traverse"),
+      pitch:part("Cradle"), slide:part("Slide"), ram:part("Ram"), torch:part("Torch")});
+  }
+  if (!rigs.length) return null;
+  const lamp = lamps["Interlock lamp"];
+  lamp.color.setHex(0x320d07);
+  lamp.emissiveIntensity = 0;
+  // These points are static in world space. Place flashes on the real wall,
+  // including for the two portals facing the opposite side of the map.
+  const roof = portal.localToWorld(new THREE.Vector3(0, 6.16, .31));
+  const fault = portal.localToWorld(new THREE.Vector3(2*wallX, 1.41, .64));
+  let current, lock = 0, weld = 0, service = 0;
+  const smooth = THREE.MathUtils.smoothstep;
+  return {
+    roof, fault, servicing:false,
+    block(type) {
+      if (type === "waf-blocked" && lock > 0) return;
+      lock = 4;
+      lamp.emissive.setHex(type === "waf-blocked" ? 0x16dfff : type === "scan-blocked" ? 0xff8b12 : 0xff2911);
+    },
+    fail(name) { damaged.add(name); weld = 7; },
+    // An old failure shows the damage without repeating the response.
+    mark(name) { damaged.add(name); },
+    clear(name) {
+      damaged.delete(name);
+      if (!damaged.size) weld = 0;
+    },
+    update(t, dt, zoom, target) {
+      const rig = rigs.length > 1 && zoom < 9 && target.distanceToSquared(roof) < 110 ? rigs[1] : rigs[0];
+      if (rig !== current) {
+        if (current) current.root.visible = false;
+        current = rig;
+        rig.root.visible = true;
+      }
+      lock = Math.max(0, lock - dt);
+      const aimed = smooth(4-lock, 0, .38) * smooth(lock, 0, .65);
+      rig.yaw.rotation.y = aimed * .54 * Math.sin(lock * 3);
+      rig.pitch.rotation.x = aimed * .175;
+      rig.slide.position.z = -.096 * aimed * Math.max(0, Math.sin(lock * 16));
+      lamp.emissiveIntensity = aimed * (2.3 + 1.4 * Math.cos(lock * 16));
+
+      // The weld is a finite response, never evidence the build has passed.
+      // Leave the fault panel exposed until the feed reports recovery.
+      weld = Math.max(0, weld - dt);
+      rig.scar.visible = damaged.size > 0;
+      const engaged = smooth(7-weld, 0, 1) * smooth(weld, 0, 1);
+      // A scan finding sends the carriage on a slow inspection stroke.
+      // Only a CI failure can expose the scar or strike a welding arc.
+      const requested = this.servicing && !damaged.size ? 1 : 0;
+      service += THREE.MathUtils.clamp(requested - service, -dt, dt);
+      const inspection = service * (1 - engaged) * (.55 + .36 * Math.sin(t * .86));
+      rig.car.position.x = rig.home * (1 - inspection) + engaged * (.219 * Math.cos(weld*2.36) - rig.home);
+      rig.torch.position.y = -.174 - engaged * (.285 + .054 * Math.sin(weld*6.5));
+      rig.ram.scale.y = -rig.torch.position.y;
+      rig.arc.visible = engaged > .98;
+      rig.arc.rotation.z = t * 8;
+      lamps.Weld.emissiveIntensity = 4.8 + 2.8 * Math.sin(t * 37);
+      lamps["Hot seam"].emissiveIntensity = .37 + 1.91 * engaged;
+      lamps["Fault lens"].emissiveIntensity = 1.3 + Math.sin(t * 6);
+    },
+  };
 }
 
-// Token silo: a ribbed steel tank on a plinth with a ladder, a feed pipe and a sight glass on the camera side.
-// `fill` is the lit column in the sight glass: scale.y 0..1 = how full (its base is the bottom of the glass).
-export function tokenSilo(glow = 0xffb84a) {
-  const g = new THREE.Group(), R = 0.46, H = 2.0, shellM = mat(0x7c8474, { metalness: 0.45, roughness: 0.5 }), trimM = mat(0x545b50, { metalness: 0.5, roughness: 0.5 });
-  const cylG = (r1, r2, h, y, seg = 18) => part(new THREE.CylinderGeometry(r1, r2, h, seg), 0, y, 0);
-  g.add(solid([cylG(R, R, H, 0.22 + H / 2), cylG(0.12, R, 0.3, 0.22 + H + 0.15), cylG(0.12, 0.12, 0.08, 0.22 + H + 0.34, 10)], shellM));
-  const trim = [cylG(R + 0.1, R + 0.14, 0.22, 0.11, 8)];
-  for (const y of [0.3, 0.95, 1.6, 2.18]) trim.push(cylG(R + 0.025, R + 0.025, 0.06, y));
-  // ladder up the back-left, feed pipe down to the ground
-  for (const dx of [-0.09, 0.09]) trim.push(bar(V(-R - 0.05, 0.22, dx), V(-R - 0.05, 2.3, dx), 0.025));
-  for (let y = 0.4; y < 2.3; y += 0.22) trim.push(bar(V(-R - 0.05, y, -0.09), V(-R - 0.05, y, 0.09), 0.02));
-  trim.push(bar(V(0, 2.5, 0), V(0, 2.72, 0), 0.07), bar(V(0, 2.72, 0), V(0, 2.72, -R - 0.14), 0.07), bar(V(0, 2.72, -R - 0.14), V(0, 0.1, -R - 0.14), 0.07));
-  g.add(solid(trim, trimM));
-  // sight glass: a dark recessed slot with the lit level column in it, turned to face the camera (+x +z)
-  const gauge = new THREE.Group(); gauge.rotation.y = Math.PI / 4; g.add(gauge);
-  const GH = 1.62, slot = new THREE.Mesh(new THREE.BoxGeometry(0.2, GH + 0.1, 0.05), mat(0x15181a, { roughness: 0.4, metalness: 0.3 })); slot.position.set(0, 0.36 + GH / 2, R); gauge.add(slot);
-  gauge.add(solid([bx(0.03, GH + 0.14, 0.07, -0.115, 0.36 + GH / 2, R), bx(0.03, GH + 0.14, 0.07, 0.115, 0.36 + GH / 2, R), bx(0.26, 0.03, 0.07, 0, 0.3, R), bx(0.26, 0.03, 0.07, 0, 0.42 + GH, R)], trimM));
-  const fillG = new THREE.BoxGeometry(0.13, GH, 0.03); fillG.translate(0, GH / 2, 0);
-  const fill = new THREE.Mesh(fillG, new THREE.MeshStandardMaterial({ color: 0x1a1206, emissive: glow, emissiveIntensity: 1.5, roughness: 0.4 }));
-  fill.position.set(0, 0.36, R + 0.022); gauge.add(fill);
-  const ticks = []; for (let k = 1; k < 4; k++) ticks.push(bx(0.05, 0.012, 0.01, 0.075, 0.36 + (GH * k) / 4, R + 0.03));
-  gauge.add(solid(ticks, mat(0xd8d4c8), false));
-  return { group: g, fill };
+// A live snapshot sets the initial height quietly. Only a live event can
+// trigger a hoist. A later release dips the cloth before raising it again.
+export function teamFlag(model, team, live) {
+  const group = model?.scene.clone(true) || new THREE.Group();
+  const cloth = group.getObjectByName("Carriage") || new THREE.Group();
+  // Cloth geometry and normals stay on the GPU. Only the morph weights
+  // and the two local materials belong to the project.
+  let dye, lens;
+  const folds = [];
+  group.traverse(o => {
+    if (o.material?.name === "Guidon") {
+      dye = o.material = o.material.clone();
+      dye.color.setHex(team);
+    }
+    if (o.material?.name === "Standard lens") lens = o.material = o.material.clone();
+    if (o.morphTargetInfluences) {
+      const {Swell, Roll, Slack} = o.morphTargetDictionary;
+      folds.push({weights:o.morphTargetInfluences, Swell, Roll, Slack});
+    }
+  });
+  cloth.position.y = live ? 2.24 : .75;
+  let height = live ? 1 : 0, dip = 0, raising = false, lowering = false;
+  return { group, cloth,
+    dispose() { dye?.dispose(); lens?.dispose(); },
+    sync(confirmed, p, ceremony) {
+      if (lens) {
+        const failed = p.pipeline?.live === "failed";
+        const color = confirmed || ceremony ? 0x45ffb6 : failed ? 0xff9818 : 0x243136;
+        lens.color.setHex(color);
+        lens.emissive.setHex(color);
+        lens.emissiveIntensity = baseOffline(p) || !(confirmed || ceremony || failed) ? 0 : 2;
+      }
+      if (ceremony) return;
+      if (!confirmed) {
+        raising = false;
+        dip = 0;
+        lowering = height > 0;
+      } else if (!raising) {
+        lowering = false;
+        height = 1;
+      }
+    },
+    hoist() {
+      lowering = false;
+      if (raising) return;
+      dip = height > .99 ? .52 : 0;
+      raising = true;
+    },
+    wave(t, wind, dt) {
+      if (lowering) {
+        height = Math.max(0, height - dt * .9);
+        if (!height) lowering = false;
+      } else if (dip > 0) {
+        dip = Math.max(0, dip - dt);
+        height = .36 + .64 * THREE.MathUtils.smoothstep(dip, 0, .52);
+      } else if (raising) {
+        height = Math.min(1, height + dt * .62);
+        if (height === 1) raising = false;
+      }
+      cloth.position.y = .75 + 1.49 * height;
+      const breeze = Math.min(1, wind);
+      const phase = t*5.2 + group.parent.position.x*.46;
+      const amplitude = .13 + .87*breeze;
+      const swell = amplitude*Math.cos(phase), roll = -amplitude*Math.sin(phase);
+      for (let i=0; i<folds.length; i++) {
+        const {weights, Swell, Roll, Slack} = folds[i];
+        weights[Swell] = swell;
+        weights[Roll] = roll;
+        weights[Slack] = 1 - .85*breeze;
+      }
+    },
+  };
 }
 
-// Warning beacon for a base that needs attention (login): a mast with a red lamp; war3d blinks `lampM`.
-export function warningBeacon() {
-  const g = new THREE.Group();
-  g.add(solid([bx(0.22, 0.1, 0.22, 0, 0.05, 0), bar(V(0, 0.1, 0), V(0, 1.9, 0), 0.06), bx(0.16, 0.05, 0.16, 0, 1.92, 0)], SITE.dark));
-  const lampM = new THREE.MeshStandardMaterial({ color: 0x5a0a06, emissive: 0xff3b2c, emissiveIntensity: 2.6, roughness: 0.3 });
-  const lamp = new THREE.Mesh(new THREE.CylinderGeometry(0.075, 0.085, 0.16, 10), lampM); lamp.position.y = 2.03; g.add(lamp);
-  const cap = new THREE.Mesh(new THREE.CylinderGeometry(0.095, 0.095, 0.03, 10), SITE.dark); cap.position.y = 2.125; g.add(cap);
-  return { group: g, lampM };
-}
-
-// Team flag on a pole (the owner's colour): replaces glowing stripes. wave(t) moves the cloth a little.
-export function teamFlag(team) {
-  const g = new THREE.Group();
-  g.add(solid([bx(0.16, 0.08, 0.16, 0, 0.04, 0), bar(V(0, 0.08, 0), V(0, 2.5, 0), 0.04)], SITE.steel));
-  const geo = new THREE.PlaneGeometry(0.78, 0.44, 6, 1); geo.translate(0.41, 0, 0);
-  const cloth = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ color: team, roughness: 0.85, side: THREE.DoubleSide })); cloth.position.y = 2.24; cloth.castShadow = true; g.add(cloth);
-  const p = geo.attributes.position, x0 = Float32Array.from(p.array);
-  return { group: g, wave(t, wind = 1) { for (let i = 0; i < p.count; i++) { const x = x0[i * 3]; p.setZ(i, Math.sin(x * 7 - t * 5) * 0.06 * x * (0.5 + wind)); p.setY(i, x0[i * 3 + 1] - x * x * 0.12); } p.needsUpdate = true; } };
+// The gantry is local to the project. The workpiece is part of the jig,
+// never a cargo object. Only the registry event can send a ship to the dock.
+export function createPackager(models, apron) {
+  if (!models.packager) return null;
+  const group = new THREE.Group(), variants = [];
+  group.name = "Image works";
+  group.position.set(0, .045, -2.54);
+  group.scale.setScalar(.25);
+  group.rotation.y = Math.PI;
+  apron.add(group);
+  let signal;
+  for (const model of [models.packager, models.packagerHero]) {
+    if (!model) continue;
+    const root = model.scene.clone(true);
+    root.traverse(o => {
+      if (o.material?.name === "Packaging signal") o.material = signal ??= o.material.clone();
+    });
+    const mixer = new THREE.AnimationMixer(root);
+    const clip = THREE.AnimationClip.findByName(model.clips, "work");
+    mixer.clipAction(clip).play();
+    root.visible = false;
+    group.add(root);
+    variants.push({root, mixer, shutter:root.getObjectByName("Shutter"), duration:clip.duration});
+  }
+  let current, running = false, open = false, phase = 0, travel = 0;
+  return { group,
+    sync(p) {
+      group.visible = p.stage !== "Idea";
+      running = !baseOffline(p) && p.release === "building";
+      open = running || (!baseOffline(p) && p.release === "built");
+      signal.emissive.setHex(running ? 0x68daff : 0x42ff9e);
+      signal.emissiveIntensity = open ? 2 : 0;
+    },
+    update(detail, dt) {
+      const rig = variants[detail] || variants[0];
+      if (!group.visible) return;
+      const changed = current !== rig;
+      if (changed) {
+        if (current) current.root.visible = false;
+        current = rig;
+        rig.root.visible = true;
+      }
+      travel = THREE.MathUtils.clamp(travel + (open ? dt : -dt)*1.4, 0, 1);
+      rig.shutter.scale.y = 1 - .97*THREE.MathUtils.smoothstep(travel, 0, 1);
+      // Freeze at the measured transition. A new poll, held TV frame or
+      // camera cut must never start a cycle or advance an idle carriage.
+      if (running) phase = (phase + dt) % rig.duration;
+      if (changed || running) rig.mixer.setTime(phase);
+    },
+    dispose() {
+      for (const rig of variants) rig.mixer.stopAllAction();
+      signal.dispose();
+    },
+  };
 }
