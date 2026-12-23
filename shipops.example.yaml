@@ -169,10 +169,26 @@ publish:                                    # optional: `shipops publish <name>`
   # gitleaks_config: ~/.config/gitleaks/rules.toml     # your own gitleaks rules (default rules otherwise)
   forbidden: ['example\.internal', '\bmy-build-host\b']  # regexes that must never go public (private IPs and *.lan always)
   exclude: [.shipops/]                      # paths left out of the public snapshot
+  # projects: {myapp: {to: my-public/myapp-go, exclude: [project.yaml]}}   # per project: target account[/repo], more exclusions
 tv:                                         # optional: ShipOps TV
-  # discreet_owners: [work]                 # those owners' projects show name, stage and busy label only
+  collect_quota: false                      # opt in on managed Claude VMs via sync-context
+  # supply_file: /run/shipops/supply.json    # optional local monitor, see docs/war-room-supply.md
+  # nas_monitor: {namespace: storage, selector: app=portal-check, port: 9000, metric: storage_portal_up, clock: storage_last_run_seconds}   # docs/war-room-nas-health.md
+  # local_models: {qwen-local: {url: "http://ai.example.org:8000/metrics", metric: "vllm:num_requests_running"}}   # docs/war-room-supply.md
+  # gpu_monitor: {url: "http://ai.example.org:9400/metrics", metric: DCGM_FI_DEV_GPU_UTIL}
+  # edge_zones: ["<zone id>"]                # blocked requests, docs/war-room-defence.md
+  # edge_token: env:CLOUDFLARE_ANALYTICS_TOKEN
+  # public_routes: {app.example.org: myapp}
+  # wazuh: {url: "https://wazuh-indexer.example.org:9200", level: 12}   # security alerts, docs/war-room-defence.md
+  # wazuh_credential: env:WAZUH_READER
+  # log_counts: {url: "http://logs.example.org:9428", probes: '"Failed password" OR "Invalid user"'}
+  # cve_registry: true                       # Harbor scan summaries of released images
+  # gpu_file: /run/shipops/gpu.json          # optional free share of the local graphics card, same document as supply_file
+  quota_low: 20                              # remaining percent
+  quota_critical: 5
+  model_tiers: {opus: artillery, haiku: scout, sonnet: standard}
   llm_key: env:LITELLM_TV_KEY               # Vera's colour lines (local model, low-rate key)
-  # voice: {model: speaches-ai/Kokoro-82M-v1.0-ONNX, rook: am_michael, vera: bf_emma}   # caster voices (same key); enabled: false = off
+  # voice: {model: speaches-ai/Kokoro-82M-v1.0-ONNX, rook: am_michael, vera: bf_emma, machine: af_heart}   # caster voices (same key); enabled: false = off
   stream_url: /tv/stream.m3u8               # shows the War Room's TV button; route /tv/stream.m3u8 + /tv/seg/ to the TV service
   stream:                                   # `shipops tv serve` (SHIPOPS_TV_* env vars win; the container uses those)
     kiosk_url: https://shipops.example.org/#/war?broadcast=1

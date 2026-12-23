@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from . import config, keys, litellm, registry
+from . import config, keys, litellm, registry, session
 from .opencode_host import Host, HostError, drift
 
 ACTOR = "shipops-cli"
@@ -60,7 +60,7 @@ def new(name: str, idea: str, owner: str, model: str | None, sensitive: bool, li
     h.prepare_repo(name, repo, settings.require("git.author_name"), settings.require("git.author_email"))
     key = litellm.LiteLLM.from_settings(settings).create(
         name, allow, owner=owner, max_budget=settings.get("llm.max_budget"), budget_duration=settings.get("llm.budget_duration"))
-    h.write_llm(name, key, settings.require("llm.base_url"), allow, default)
+    h.write_llm(name, key, settings.require("llm.base_url"), allow, default, session.auto_mode(settings, reg.get(name)))
     del key
     reg.audit(ACTOR, "llm-key-create", name, alias=litellm.alias(name), models=allow)
     pid, wid = h.register(name)
@@ -78,7 +78,7 @@ def change(p: dict[str, Any], request: str, model: str | None, settings: config.
     if model and model != p.get("model"):
         allow, default = _models(settings, model, sensitive)
         litellm.LiteLLM.from_settings(settings).update_models(name, allow)
-        h.update_llm_config(name, settings.require("llm.base_url"), allow, default)
+        h.update_llm_config(name, settings.require("llm.base_url"), allow, default, session.auto_mode(settings, p))
         reg.update(name, model=default)
         reg.audit(ACTOR, "model-change", name, model=default)
     model = model or p.get("model")

@@ -13,6 +13,9 @@ switches to the live segments. No playlist or segment request for `idle` seconds
 stopped and GPU/CPU go back to zero. If the renderer dies while people watch, the tuning loop comes back and the
 renderer is restarted with a growing back-off.
 
+In relay mode the station keeps three completed segments in reserve. If the next segment is late after those
+run out, the tuning film plays while the same renderer catches up. Resume at a film boundary with fresh footage.
+
 One playlist, one media sequence: the server keeps its own rolling window (Timeline) over tuning and live segments
 and marks every jump (loop wrap, tuning -> live, live -> tuning) with EXT-X-DISCONTINUITY, so players (hls.js,
 Safari, ffmpeg in Plex/Dispatcharr) see one continuous live stream.
@@ -46,6 +49,8 @@ DEFAULTS: dict[str, Any] = {
     "encoder": "h264_nvenc",          # h264_nvenc on the GPU node; libx264 for tests without a GPU
     "gl": "auto",                     # vulkan | gl-egl | auto (vulkan, then gl-egl if Chromium reports a software GPU)
     "browser_channel": "chromium",    # Playwright channel: chromium (new headless) | chromium-headless-shell
+    "capture": "screencast",          # how pictures leave the page: tab | screencast | auto (tab, then screencast)
+    "profile": "standard",
     "width": 1280, "height": 720, "fps": 30, "bitrate": "4M", "segment": 2,
     "idle": 300,                      # seconds without playlist/segment requests before the renderer stops
     "workdir": "/tmp/shipops-tv",     # live segments (an emptyDir in k8s)
@@ -64,6 +69,8 @@ class TvOptions:
     encoder: str = "h264_nvenc"
     gl: str = "auto"
     browser_channel: str = "chromium"
+    capture: str = "screencast"
+    profile: str = "standard"
     width: int = 1280
     height: int = 720
     fps: int = 30
@@ -81,7 +88,8 @@ class TvOptions:
 
     @property
     def tuning_path(self) -> Path:
-        return Path(self.tuning_dir or Path(self.workdir) / "tuning")
+        base = Path(self.tuning_dir or Path(self.workdir) / "tuning")
+        return base.with_name(base.name + "-native") if self.profile in ("native", "relay") else base
 
     def headers(self) -> dict[str, str]:
         """Kiosk request headers; values are secret references (env:/file:/vault:), resolved here, never logged."""
@@ -107,10 +115,17 @@ def options(settings_raw: dict | None = None, env: dict | None = None, **overrid
             vals[k] = env[ENV[k]]
         if overrides.get(k) not in (None, ""):
             vals[k] = overrides[k]
+    if vals["profile"] not in ("standard", "native", "relay"):
+        raise ValueError("tv profile must be standard, native or relay")
+    if vals["profile"] in ("native", "relay"):
+        # A fixed profile keeps the tuning loop and live HLS segments compatible.
+        vals.update(width=1920, height=1080, fps=30, bitrate="8M", segment=2)
     for k in INTS:
         vals[k] = int(vals[k])
     if vals["gl"] not in ("auto", "vulkan", "gl-egl"):
         raise ValueError(f"tv gl must be auto, vulkan or gl-egl, not {vals['gl']!r}")
+    if vals["capture"] not in ("auto", "tab", "screencast"):
+        raise ValueError(f"tv capture must be auto, tab or screencast, not {vals['capture']!r}")
     if vals["idle"] < 30 or vals["segment"] < 1 or vals["fps"] < 1:
         raise ValueError("tv idle must be >= 30 s, segment >= 1 s, fps >= 1")
     return TvOptions(**{k: (str(v) if k not in INTS else v) for k, v in vals.items()})
@@ -299,13 +314,15 @@ class Station:
     def __init__(self, opts: TvOptions, render_cmd: list[str] | None = None, clock: Callable[[], float] = time.monotonic,
                  spawn: Callable[..., Any] | None = None, prefill: int = 3, min_ready: int = 2):
         self.opts, self.clock, self.prefill, self.min_ready = opts, clock, prefill, min_ready
+        self.reserve = 3 if opts.profile == "relay" else 0
+        self.min_ready += self.reserve
         self.render_cmd = render_cmd or render_command(opts)
         self._spawn = spawn or (lambda cmd: subprocess.Popen(cmd, start_new_session=True))  # own group: kill it whole
         self.tuner = Tuner(idle_after=opts.idle)
         self.timeline = Timeline(window=8, target=opts.segment)   # ffmpeg keeps 6 listed + 6 more on disk
         self.loop = TuningLoop(load_tuning(opts.tuning_path, opts))
         self.mode = "tuning"          # what the playlist is fed from right now
-        self.edge = 0.0               # when the next tuning segment is due (real time)
+        self.edge = 0.0               # when the next tuning or delayed segment is due
         self.last_live = -1           # media sequence of the newest live segment already published
         self.proc = None
         self.lock = threading.Lock()
@@ -348,7 +365,9 @@ class Station:
             now = self.clock()
             return {"state": self.tuner.state, "feed": self.mode, "renderer": self.alive(),
                     "idle_s": round(min(self.tuner.idle_for(now), 1e9), 1), "failures": self.tuner.failures,
-                    "media_sequence": self.timeline.next_seq}
+                    "media_sequence": self.timeline.next_seq, "profile": self.opts.profile,
+                    "buffer_s": round(sum(s.duration for s in self.live_segments() if s.seq > self.last_live), 2)
+                    if self.tuner.state == "live" else 0}
 
     # renderer process
     def alive(self) -> bool:
@@ -395,10 +414,14 @@ class Station:
                 self._to_tuning(now)
             elif a == "live":
                 self.mode = "live"
-                segs = self.live_segments()[-self.prefill:]
+                available = self.live_segments()
+                if self.reserve:
+                    available = available[:-self.reserve]
+                segs = available[-self.prefill:]
                 for i, s in enumerate(segs):
                     self.timeline.add("seg/live/" + s.uri, s.duration, disc=i == 0)
                     self.last_live = s.seq
+                self.edge = now + (segs[-1].duration if segs else self.opts.segment)
 
     def _why_stop(self, now: float) -> str:
         if self.tuner.state == "off":
@@ -419,14 +442,43 @@ class Station:
             return
         if self.mode == "tuning":
             while now >= self.edge:
+                # A running renderer can still be catching up after an underrun.
+                # Finish the film, then take one new segment and keep a full reserve.
+                if self.reserve and self.tuner.state == "live" and self.loop.i == 0:
+                    fresh = [s for s in self.live_segments() if s.seq > self.last_live]
+                    if len(fresh) > self.reserve:
+                        s = fresh[-1 - self.reserve]
+                        self.timeline.add("seg/live/" + s.uri, s.duration, disc=True)
+                        self.last_live = s.seq
+                        self.edge = now + s.duration
+                        self.mode = "live"
+                        self.log("relay reserve refilled, back on air")
+                        return
                 s = self.loop.next()
                 self.timeline.add(s.uri, s.duration, s.disc)
                 self.edge += s.duration
-        else:
-            for s in self.live_segments():
-                if s.seq > self.last_live:
-                    self.timeline.add("seg/live/" + s.uri, s.duration)
-                    self.last_live = s.seq
+        elif not self.reserve or now >= self.edge:
+            available = self.live_segments()
+            # Publish muxed audio and video together on a steady clock. During
+            # a short encoder stall the withheld segments keep going on air.
+            for s in available:
+                if s.seq <= self.last_live:
+                    continue
+                gap = self.last_live >= 0 and s.seq != self.last_live + 1
+                self.timeline.add("seg/live/" + s.uri, s.duration, s.disc or gap)
+                self.last_live = s.seq
+                if self.reserve:
+                    self.edge = max(now + .75 * s.duration, self.edge + s.duration)
+                    return
+            if self.reserve:
+                # Keep the renderer and its sequence cursor. Only the on-air
+                # source changes. Add one shot, without a startup prefill burst.
+                self.log("relay reserve empty, playing the tuning film")
+                self.mode = "tuning"
+                self.loop.restart()
+                s = self.loop.next(force_disc=True)
+                self.timeline.add(s.uri, s.duration, s.disc)
+                self.edge = now + s.duration
 
     def shutdown(self) -> None:
         with self.lock:
@@ -454,8 +506,8 @@ def stop_process(p, grace: float = 8.0) -> None:
 def render_command(opts: TvOptions) -> list[str]:
     """The renderer child process; serve's own options are passed on as flags (the environment is inherited too)."""
     cmd = [sys.executable, "-m", "shipops", "tv", "render", "--encoder", opts.encoder, "--gl", opts.gl,
-           "--workdir", opts.workdir]
-    return cmd + (["--kiosk-url", opts.kiosk_url] if opts.kiosk_url else [])
+           "--capture", opts.capture, "--workdir", opts.workdir]
+    return cmd + ["--profile", opts.profile] + (["--kiosk-url", opts.kiosk_url] if opts.kiosk_url else [])
 
 
 def load_tuning(path: Path, opts: TvOptions | None = None) -> list[Seg]:
@@ -548,7 +600,7 @@ def serve(opts: TvOptions, host: str, port: int) -> None:
     import uvicorn
     station = Station(opts)
     print(f"shipops tv on http://{host}:{port}/tv/stream.m3u8 and /tv/stream.ts  (renderer on demand, stops after {opts.idle} s idle; "
-          f"encoder {opts.encoder}, gl {opts.gl})", flush=True)
+          f"encoder {opts.encoder}, gl {opts.gl}, capture {opts.capture})", flush=True)
     uvicorn.run(build_app(station, self_url=f"http://127.0.0.1:{port}"), host=host, port=port, log_level="warning")
 
 
@@ -556,14 +608,18 @@ def serve(opts: TvOptions, host: str, port: int) -> None:
 def add_parser(sub) -> None:
     tv = sub.add_parser("tv", help="ShipOps TV: on-demand HLS stream of the War Room")
     tsub = tv.add_subparsers(dest="tv_cmd", required=True)
-    common = dict(encoder=None, gl=None, kiosk_url=None, workdir=None, tuning_dir=None)
+    common = dict(encoder=None, gl=None, capture=None, kiosk_url=None, workdir=None, tuning_dir=None)
     for name, helptext in (("serve", "on-demand HLS server (/tv/stream.m3u8)"),
                            ("render", "the renderer: Chromium -> ffmpeg -> HLS until stopped (started by serve)"),
                            ("tuning", "pre-render the tuning loop"),
-                           ("check", "GPU check: renderer string, fps, one HLS segment (uses the demo War Room)")):
+                           ("check", "GPU check: renderer string, capture method, new pictures/s in the finished video (demo War Room)")):
         p = tsub.add_parser(name, help=helptext)
+        p.add_argument("--profile", choices=["standard", "native", "relay"],
+                       help="native selects 1080p30 at 8 Mbps, relay adds broadcast delay")
         p.add_argument("--encoder", help="h264_nvenc (default) or libx264")
         p.add_argument("--gl", choices=["auto", "vulkan", "gl-egl"])
+        p.add_argument("--capture", choices=["auto", "tab", "screencast"],
+                       help="how pictures leave the page (default auto: tab capture, else the screencast)")
         p.add_argument("--kiosk-url", dest="kiosk_url")
         p.add_argument("--workdir")
         p.add_argument("--tuning-dir", dest="tuning_dir")
@@ -585,7 +641,7 @@ def cli(args) -> int:
         raw = config.load(getattr(args, "config", None)).raw
     except config.ConfigError:
         raw = {}
-    opts = options(raw, encoder=args.encoder, gl=args.gl, kiosk_url=args.kiosk_url, workdir=args.workdir,
+    opts = options(raw, profile=args.profile, encoder=args.encoder, gl=args.gl, capture=args.capture, kiosk_url=args.kiosk_url, workdir=args.workdir,
                    tuning_dir=args.tuning_dir)
     from . import tvrender
     if args.tv_cmd == "serve":

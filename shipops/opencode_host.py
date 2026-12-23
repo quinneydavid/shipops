@@ -57,7 +57,7 @@ def check_name(name: str) -> str:
     return name
 
 
-def opencode_config(name: str, base_url: str, models: list[str], default: str) -> str:
+def opencode_config(name: str, base_url: str, models: list[str], default: str, auto: bool = True) -> str:
     """Pure: the project's OpenCode config. The key is read from a file next to it, never inlined."""
     if default not in models:
         raise ValueError("default model must be on the allow-list")
@@ -69,6 +69,9 @@ def opencode_config(name: str, base_url: str, models: list[str], default: str) -
                                    "models": {m: {"name": m} for m in models}}},
         "model": f"{PROVIDER_ID}/{default}",
         "share": "disabled", "autoupdate": False,
+        # auto mode (Settings agent.auto_mode): no approval prompts; otherwise OpenCode asks before edits and commands
+        "permission": {"edit": "allow", "bash": "allow", "webfetch": "allow"} if auto else
+                      {"edit": "ask", "bash": "ask", "webfetch": "ask"},
     }, indent=2) + "\n"
 
 
@@ -232,14 +235,14 @@ class Host:
         ]))
         return d
 
-    def write_llm(self, name: str, key: str, base_url: str, models: list[str], default: str) -> str:
+    def write_llm(self, name: str, key: str, base_url: str, models: list[str], default: str, auto: bool = True) -> str:
         base = f"~/.config/shipops/projects/{check_name(name)}"
         self.put(f"{base}/llm.key", key.strip() + "\n")
-        self.put(f"{base}/opencode.json", opencode_config(name, base_url, models, default))
+        self.put(f"{base}/opencode.json", opencode_config(name, base_url, models, default, auto))
         return f"{base}/opencode.json"
 
-    def update_llm_config(self, name: str, base_url: str, models: list[str], default: str) -> None:
-        self.put(f"~/.config/shipops/projects/{check_name(name)}/opencode.json", opencode_config(name, base_url, models, default))
+    def update_llm_config(self, name: str, base_url: str, models: list[str], default: str, auto: bool = True) -> None:
+        self.put(f"~/.config/shipops/projects/{check_name(name)}/opencode.json", opencode_config(name, base_url, models, default, auto))
 
     def register(self, name: str) -> tuple[str, str]:
         """Paseo project + workspace on exactly <root>/<name>; reuses existing ones. Returns (project_id, workspace_id)."""

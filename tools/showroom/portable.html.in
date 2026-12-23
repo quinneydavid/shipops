@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>The Token Wars • 2028 | ShipOps War Room</title>
+<style>
+:root{color-scheme:dark;background:#0b1111;color:#f0f5ea;font:14px system-ui,sans-serif}
+body{margin:0;overflow:hidden}
+#war{inset:0;position:fixed}
+[hidden]{display:none!important}
+button{font:600 12px/1.35 system-ui;background:#192327;color:#d9e4e3;border:1px solid #39484a;border-radius:4px;padding:6px 9px;cursor:pointer}
+button:hover,button:focus-visible{border-color:#ffc857;color:white}
+#views{display:grid;grid-template-columns:1.7fr 1fr 1fr 1fr 1fr;gap:2px;margin:6px 0}
+#views button{font-size:11px;padding:8px 0;border-color:transparent}
+#views [aria-pressed=true],#practice [aria-pressed=true]{color:#f8c576;background:#423625;border-color:#ac8446}
+#views svg{margin-right:5px;vertical-align:-1px}
+#practice{display:grid;grid-template-columns:1fr 1fr;gap:4px}
+#practice b{grid-column:1/-1;margin:10px 0 5px;color:#9fceca;font:600 10px ui-monospace,monospace;text-transform:uppercase;letter-spacing:.1em}
+#intro{position:fixed;z-index:10;inset:0;display:grid;align-content:center;justify-content:start;justify-items:start;background:#080f13;isolation:isolate;padding:clamp(24px,7vw,118px)}
+#intro video,#intro::before{position:absolute;inset:0;width:100%;height:100%;z-index:-2;object-fit:cover;object-position:66% 50%}
+#intro::before{content:"";z-index:-1;background:linear-gradient(90deg,#060d11 3%,#081419eb 25%,#0b151e88 55%,#03111a22)}
+@media(prefers-reduced-motion:reduce){#intro video{display:none}}
+#intro h1{font:900 clamp(40px,8vw,108px)/.98 system-ui;margin:18px 0;letter-spacing:-.06em}
+#intro .eyebrow{font:700 13px monospace;letter-spacing:.24em;color:#ffc857}
+#intro p{max-width:540px;line-height:1.6;color:#b9c8c5}
+#intro strong{color:#ffc857}
+#war canvas{touch-action:none}
+@media(max-width:1100px){#war .bc-top{top:auto;bottom:92px;left:50%;max-width:96vw;transform:translateX(-50%)}#war .bc-mini{display:none}#war .bc-third{left:12px;right:12px}}
+@media(max-width:700px){#views small{display:none}#war .bc-feed{top:172px}}
+#views #tour-start{color:#10201e;background:#98daca;border-color:#a1eedb}#views #tour-start:hover{background:#c3f0de}
+#tour-ui{position:fixed;z-index:12;top:52px;left:50%;transform:translateX(-50%);display:flex;align-items:center;gap:6px;padding:6px 9px;background:#0c1a1ded;border:1px solid #4b6c6c;box-shadow:0 4px 18px #050b0d55;border-radius:5px;max-width:96vw;width:max-content}
+#tour-ui button{padding:6px 10px;font-size:13px}
+#tour-ui strong{display:block;font-weight:650;letter-spacing:.015em}
+#tour-ui small{font:600 10px/1.3 monospace;letter-spacing:.13em;color:#a6e2ce}
+#tour-ui div{padding:0 9px 0 4px;min-width:161px}
+#tour-ui button:disabled{opacity:.42}
+#tour-ui #tour-stop{color:#ffda90}
+@media(max-width:480px){#tour-ui{top:47px;gap:3px;padding:4px}#tour-ui button{padding:5px 7px}#tour-ui div{min-width:122px}#tour-ui strong{font-size:12px}}
+</style>
+<div id="war"></div>
+<section id="intro"><video autoplay muted playsinline loop aria-hidden="true" src="%%PATROL%%"></video><div class="eyebrow">SHIPOPS / WAR ROOM / 2028</div><h1>THE TOKEN<br>WARS</h1>
+<p>A patrol rolls out of the human outpost. Inside the perimeter, engineers and their AI crews keep the servers running.</p>
+<p>Beyond the gate, rogue machines run on salvaged desktop GPUs. Both sides depend on the same compute exchanges.</p>
+<strong id="status" role="status">Preparing the offline demonstration…</strong></section>
+<div id="tour-ui" hidden role="group" aria-label="Field tour">
+  <div aria-live="polite"><small></small><strong></strong></div>
+  <button id="tour-back" aria-label="Previous stop">‹</button>
+  <button id="tour-next" aria-label="Next stop">›</button>
+  <button id="tour-stop">End tour</button>
+</div>
+<div id="views" hidden>
+  <button id="tour-start"><svg viewBox="0 0 12 12" width="10" height="10" aria-hidden="true"><path fill="currentColor" d="M2 0L12 6 2 12Z"/></svg>Field tour</button>
+  <button data-view="day" aria-pressed="true">Day</button>
+  <button data-view="dusk">Dusk</button>
+  <button data-view="night">Night</button>
+  <button data-view="storm">Storm</button>
+  <div id="practice"><b>Equipment · simulation</b>
+    <button data-practice="lift">Dispatch Bison</button>
+    <button id="dock">Load Bison</button>
+    <button data-practice="plant">Run extractor</button>
+    <button data-practice="ship">Call ship</button>
+    <button data-practice="export">Send export</button>
+    <button data-practice="vault">Open vault</button>
+    <button data-practice="scan">Test scanner</button>
+    <button data-practice="runners">Runner lights</button>
+    <button data-practice="flight">Take off</button>
+    <b>Crew · simulation</b>
+    <button data-drill="signal">Critical</button>
+    <button data-drill="stop">Limit hit</button>
+    <button data-drill="radio">Call in</button>
+    <button data-drill="reset">Reset</button>
+    <button data-drill="resume">End drill</button>
+  </div>
+
+</div>
+<script type="importmap">%%IMPORTS%%</script>
+<script>window.warFiles=%%ASSETS%%;window.__shipopsDemo=true;window.__shipopsPreview=true;</script>
+<script type="module">
+try {
+  const projects = %%PROJECTS%%;
+  const {start} = await import("war/js/war3d.js");
+  const room = await start(document.querySelector("#war"), projects);
+  const views = {day:{hour:15},night:{hour:22},storm:{kind:"storm",hour:15},dusk:{hour:18.85}};
+  room.update(projects);
+  room.setView(views.day);
+  const tourBar=document.querySelector("#tour-ui"), tourBack=document.querySelector("#tour-back");
+  const tour = room.fieldTour((index,count,label) => {
+    tourBar.hidden = false;
+    tourBar.querySelector("small").textContent = "FIELD TOUR  " + (index+1) + " / " + count;
+    tourBar.querySelector("strong").textContent = label;
+    tourBack.disabled = index === 0;
+  }, () => { tourBar.hidden = true; });
+  document.querySelector("#tour-start").onclick = tour.start;
+  document.querySelector("#tour-stop").onclick = tour.stop;
+  document.querySelector("#tour-next").onclick = () => tour.step(1);
+  tourBack.onclick = () => tour.step(-1);
+  document.addEventListener("click", e => {
+    if (!tourBar.hidden && !tourBar.contains(e.target)) tour.stop();
+  },true);
+  document.addEventListener("keydown", e => {
+    if (!tourBar.hidden && (e.key === "Escape" || e.key.toLowerCase()==="h" ||
+        e.key.startsWith("Arrow") || /^[wasdqe+\-=]$/i.test(e.key))) tour.stop();
+  }, true);
+  document.querySelector("#war").addEventListener("wheel",tour.stop,{passive:true});
+  document.querySelector("#war canvas").addEventListener("pointerdown",tour.stop);
+  document.addEventListener("visibilitychange", () => { if (document.hidden) tour.stop(); });
+  document.querySelector("#dock").onclick = () => room.loadingDemo();
+  for (const button of document.querySelectorAll("[data-view]")) button.onclick = () => {
+    for (const b of document.querySelectorAll("[data-view]")) b.setAttribute("aria-pressed",String(b===button));
+    room.setView(views[button.dataset.view]);
+  };
+  for (const button of document.querySelectorAll("[data-practice]")) {
+    button.onclick = () => room.rehearse(button.dataset.practice);
+  }
+  const drills = document.querySelectorAll("[data-drill]");
+  let endDrill;
+  for (const button of drills) button.onclick = () => {
+    clearTimeout(endDrill);
+    room.rehearse(button.dataset.drill);
+    for (const b of drills) b.setAttribute("aria-pressed", String(b === button && b.dataset.drill !== "resume"));
+    if (button.dataset.drill === "reset") endDrill = setTimeout(() => button.setAttribute("aria-pressed","false"), 3300);
+  };
+  const viewsBar = document.querySelector("#views");
+  document.querySelector(".wr-preview").appendChild(viewsBar);
+  document.querySelector('[data-page="Drills"]').appendChild(document.querySelector("#practice"));
+  viewsBar.hidden = false;
+  const clip = document.querySelector("#intro video");
+  clip.pause(); clip.removeAttribute("src"); clip.load();
+  document.querySelector("#intro").hidden = true;
+  if (!new URLSearchParams(location.hash.split("?")[1]).has("at")) room.outpost();
+} catch(error) {
+  document.querySelector("#status").textContent="The map could not start. Open this file in a browser with WebGL 2 and import map support.";
+  console.error(error);
+}
+</script>
+</html>

@@ -18,9 +18,9 @@ def test_spec_defaults_to_the_imported_image():
 
 def test_spec_release_block():
     s = rl.parse_spec("name: x\nrelease:\n  version_file: app/__init__.py\n  registries: [harbor, ghcr]\n"
-                      "  images:\n    - name: sg-miles-advisor\n      replaces: sg-card-advisor\n    - web\n")
+                      "  images:\n    - name: miles-planner\n      replaces: sg-card-advisor\n    - web\n")
     assert s.version_file == "app/__init__.py" and s.registries == ["harbor", "ghcr"]
-    assert [(i.name, i.replaces) for i in s.images] == [("sg-miles-advisor", "sg-card-advisor"), ("web", None)]
+    assert [(i.name, i.replaces) for i in s.images] == [("miles-planner", "sg-card-advisor"), ("web", None)]
 
 
 @pytest.mark.parametrize("text", ["release:\n  registries: [ghcr]\n", "release:\n  registries: [harbor, dockerhub]\n",
@@ -39,17 +39,17 @@ def test_version_in_file():
 
 # --- build ---------------------------------------------------------------------------------------------------------
 
-BUILD = {"metadata": {"name": "sg-miles-advisor"},
+BUILD = {"metadata": {"name": "miles-planner"},
          "spec": {"source": {"type": "Git", "git": {"url": "https://github.com/o/r", "revision": "main"}},
                   "strategy": {"kind": "BuildStrategy", "name": "buildkit"},
-                  "output": {"image": f"{REG}/sg-miles-advisor", "pushSecret": "harbor-push"}}}
+                  "output": {"image": f"{REG}/miles-planner", "pushSecret": "harbor-push"}}}
 
 
 def test_buildrun_pins_tag_and_version():
-    br = rl.buildrun(BUILD, "0.10.13", "sg-miles-advisor")
+    br = rl.buildrun(BUILD, "0.10.13", "miles-planner")
     spec = br["spec"]["build"]["spec"]
     assert spec["source"]["git"]["revision"] == "v0.10.13"
-    assert spec["output"]["image"] == f"{REG}/sg-miles-advisor:0.10.13"
+    assert spec["output"]["image"] == f"{REG}/miles-planner:0.10.13"
     assert br["metadata"]["labels"]["shipops.dev/started-by"] == "shipops"
     b2 = {"metadata": {"name": "app"}, "spec": {"source": {"git": {"revision": "main"}}, "output": {"image": "r.example.org/app"}}}
     assert "example.org/project" in rl.buildrun(b2, "1.0.0", "app", label_prefix="example.org/")["metadata"]["labels"]
@@ -81,14 +81,30 @@ HELM = f"""        image:
 
 
 def test_bump_plain_image_lines_and_rename():
-    new, n = rl.bump(PLAIN, REG, "sg-card-advisor", "sg-miles-advisor", "0.10.13", D_NEW)
-    assert n == 1 and f"image: {REG}/sg-miles-advisor:0.10.13@{D_NEW}" in new
+    new, n = rl.bump(PLAIN, REG, "sg-card-advisor", "miles-planner", "0.10.13", D_NEW)
+    assert n == 1 and f"image: {REG}/miles-planner:0.10.13@{D_NEW}" in new
     assert f"{REG}/sg-card-advisor-extra:1.0.0@{D_OLD}" in new          # a longer name is a different image
 
 
 def test_bump_helm_repository_and_tag():
     new, n = rl.bump(HELM, REG, "race-wall", "race-wall", "0.14.1", D_NEW)
     assert n == 1 and f"repository: {REG}/race-wall\n" in new and f"tag: 0.14.1@{D_NEW}\n" in new
+
+
+def test_a_release_leaves_jobs_alone():
+    """A Job's pod template never changes: a new image in a finished one stopped every app of the Kustomization."""
+    image = f"{REG}/shipops-tv:0.3.88@{D_NEW}"
+    job = f"# one-off\napiVersion: batch/v1\nkind: Job\nmetadata:\n  name: tv-test\nspec: {{template: {{}}}}\nx:\n  image: {image}\n"
+    cron = job.replace("kind: Job", "kind: CronJob")
+    forced = job.replace("  name: tv-test", '  name: tv-test\n  annotations: {kustomize.toolkit.fluxcd.io/force: "enabled"}')
+    new = "sha256:" + "e" * 64
+
+    def bump(text):
+        return rl.bump(text, REG, "shipops-tv", "shipops-tv", "0.3.89", new)
+    assert bump(job) == (job, 0)
+    for text in (cron, forced):
+        assert bump(text) == (text.replace(f"0.3.88@{D_NEW}", f"0.3.89@{new}"), 1)
+    assert bump(f"{job}---\n{cron}---\n{job}") == (f"{job}---\n{bump(cron)[0]}---\n{job}", 1)
 
 
 def test_find_refs():
@@ -106,34 +122,34 @@ def test_running_digests_only_ready_pods():
 # --- state machine -------------------------------------------------------------------------------------------------
 
 def rel(**kw):
-    base = rl.begin("0.10.13", "a" * 40, rl.parse_spec("release:\n  images:\n    - name: sg-miles-advisor\n"
+    base = rl.begin("0.10.13", "a" * 40, rl.parse_spec("release:\n  images:\n    - name: miles-planner\n"
                                                         "      replaces: sg-card-advisor\n"), 1000.0)
     base.update(kw)
     return base
 
 
 def test_tagged_without_a_build_opens_a_build_pr_then_builds_after_the_merge():
-    new, acts = rl.step(rel(), rl.Facts(builds={"sg-miles-advisor": None}), 1001)
+    new, acts = rl.step(rel(), rl.Facts(builds={"miles-planner": None}), 1001)
     assert new["state"] == "tagged" and acts == ["open-build-pr"]
     waiting = rel(state="build-pr", build_pr=12)
-    assert rl.step(waiting, rl.Facts(builds={"sg-miles-advisor": None}, pr={"state": "open"}), 1002) == (waiting, [])
-    assert rl.step(waiting, rl.Facts(builds={"sg-miles-advisor": BUILD}), 1003)[1] == ["create-buildruns"]
-    closed = rl.step(waiting, rl.Facts(builds={"sg-miles-advisor": None}, pr={"state": "closed"}), 1004)[0]
+    assert rl.step(waiting, rl.Facts(builds={"miles-planner": None}, pr={"state": "open"}), 1002) == (waiting, [])
+    assert rl.step(waiting, rl.Facts(builds={"miles-planner": BUILD}), 1003)[1] == ["create-buildruns"]
+    closed = rl.step(waiting, rl.Facts(builds={"miles-planner": None}, pr={"state": "closed"}), 1004)[0]
     assert closed["state"] == "failed" and "closed without merging" in closed["error"]
     assert rl.next_command(waiting) == "merge 12" and "#12" in rl.status_text("x", {**waiting, "version": "1.0.0"})
-    new, acts = rl.step(rel(), rl.Facts(builds={"sg-miles-advisor": BUILD}), 1001)
+    new, acts = rl.step(rel(), rl.Facts(builds={"miles-planner": BUILD}), 1001)
     assert new["state"] == "tagged" and acts == ["create-buildruns"]
 
 
 def test_building_to_built_to_pr():
-    r = rel(state="building", buildruns=["br-1"], image_base={"sg-miles-advisor": f"{REG}/sg-miles-advisor"})
+    r = rel(state="building", buildruns=["br-1"], image_base={"miles-planner": f"{REG}/miles-planner"})
     running = {"br-1": {"status": {"conditions": [{"type": "Succeeded", "status": "Unknown"}]}}}
     assert rl.step(r, rl.Facts(buildruns=running), 1002) == (r, [])
     done = {"br-1": {"status": {"conditions": [{"type": "Succeeded", "status": "True"}], "output": {"digest": D_NEW}}}}
     new, acts = rl.step(r, rl.Facts(buildruns=done), 1003)
     assert new["state"] == "built" and acts == ["open-pr"]
-    assert new["built"] == [{"name": "sg-miles-advisor", "replaces": "sg-card-advisor", "buildrun": "br-1",
-                             "digest": D_NEW, "image": f"{REG}/sg-miles-advisor:0.10.13"}]
+    assert new["built"] == [{"name": "miles-planner", "replaces": "sg-card-advisor", "buildrun": "br-1",
+                             "digest": D_NEW, "image": f"{REG}/miles-planner:0.10.13"}]
 
 
 def test_build_failure_is_reported():
@@ -144,7 +160,7 @@ def test_build_failure_is_reported():
 
 
 def test_pr_merged_then_live_or_stuck():
-    built = [{"name": "sg-miles-advisor", "digest": D_NEW, "image": "x"}]
+    built = [{"name": "miles-planner", "digest": D_NEW, "image": "x"}]
     r = rel(state="pr-open", pr=812, built=built)
     assert rl.step(r, rl.Facts(pr={"state": "open"}), 1004)[0]["state"] == "pr-open"
     assert rl.step(r, rl.Facts(pr={"state": "closed", "merged": False}), 1004)[0]["state"] == "failed"
@@ -157,7 +173,7 @@ def test_pr_merged_then_live_or_stuck():
 
 def test_status_text_ends_with_the_next_command():
     t = rl.status_text("cards", rel(state="pr-open", pr=812, pr_url="https://x/812", deploy_repo="gitops",
-                                    built=[{"image": f"{REG}/sg-miles-advisor:0.10.13", "digest": D_NEW}]))
+                                    built=[{"image": f"{REG}/miles-planner:0.10.13", "digest": D_NEW}]))
     assert t.splitlines()[-1] == "merge 812" and "Deploy PR #812" in t
     assert rl.next_command(rel(state="live")) is None
     assert "FAILED at build" in rl.status_text("cards", rel(state="failed", failed_at="build", error="boom"))

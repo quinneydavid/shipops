@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+from pathlib import Path
 
 import yaml
 
@@ -102,12 +103,49 @@ case "$1" in
     [ -n "$kind" ] && [ -n "$what" ] && [ -n "$why" ] || { echo 'usage: shipops request <model|lab-change|access|storage|other> "<what>" --why "<why>" [--change "<exact change>"]' >&2; exit 2; }
     jq -n --arg k "$kind" --arg w "$what" --arg y "$why" --arg c "$change" '{kind:$k, what:$w, why:$y, change:$c}' | txt request ;;
   requests) txt requests ;;
+  owner)   shift  # an owner item: shipops owner "<ask>" --kind word|login|decision|third-party --action "<exact>" [--blocks ..] [--check ..]
+    ask="$1"; [ $# -ge 1 ] && shift; kind=""; action=""; blocks=""; check=""
+    while [ $# -gt 0 ]; do case "$1" in --kind) kind="$2"; shift 2 ;; --action) action="$2"; shift 2 ;; --blocks) blocks="$2"; shift 2 ;; --check) check="$2"; shift 2 ;; *) echo "unknown option $1" >&2; exit 2 ;; esac; done
+    jq -n --arg a "$ask" --arg k "$kind" --arg x "$action" --arg b "$blocks" --arg c "$check" '{ask:$a, kind:$k, action:$x, blocks:$b, check:$c}' | txt owner ;;
+  scan)    # the publish scans (secrets, private IPs, *.lan, forbidden names) on this repo's files, before a commit or PR
+    d=$(git rev-parse --show-toplevel 2>/dev/null) || { echo "run it inside the project repo" >&2; exit 2; }
+    # only text-sized files (the name scan skips files over 2 MB anyway); big repos stay under the gate's limit
+    out=$(cd "$d" && git ls-files -z -co --exclude-standard \
+          | python3 -c 'import os,sys; [sys.stdout.buffer.write(f+b"\0") for f in sys.stdin.buffer.read().split(b"\0") if f and os.path.isfile(f) and os.path.getsize(f) < 2000000]' \
+          | xargs -0 -r tar --ignore-failed-read -czf - 2>/dev/null | base64 -w0 \
+          | ssh -o BatchMode=yes shipops-gate scan); rc=$?
+    printf '%s' "$out" | jq -r '.text // ("refused: " + (.error // "?"))' 2>/dev/null || printf '%s\n' "$out"; exit $rc ;;
+  release-asset) shift  # attach a built file (e.g. the signed APK) to the public copy's release: shipops release-asset <vX.Y.Z> <file>
+    [ $# -eq 2 ] && [ -f "$2" ] || { echo 'usage: shipops release-asset <vX.Y.Z> <file>  (names allowed by project.yaml publish.assets)' >&2; exit 2; }
+    out=$(base64 -w0 "$2" | ssh -o BatchMode=yes shipops-gate release-asset "$1" "$(basename "$2")"); rc=$?
+    printf '%s' "$out" | jq -r 'if .ok then "attached: " + (.asset // "?") else "refused: " + (.error // "?") end' 2>/dev/null || printf '%s\n' "$out"; exit $rc ;;
   build)   shift  # queue a build on a shared builder: shipops build <target> --ref <ref> [--check|--upload]
     target="$1"; [ $# -ge 1 ] && shift; ref=""; mode=check
     while [ $# -gt 0 ]; do case "$1" in --ref) ref="$2"; shift 2 ;; --check) mode=check; shift ;; --upload) mode=upload; shift ;; *) echo "unknown option $1" >&2; exit 2 ;; esac; done
     [ -n "$target" ] && [ -n "$ref" ] || { echo 'usage: shipops build <target> --ref <tag|branch|sha> [--check|--upload]' >&2; exit 2; }
     txt build "$target" "$ref" "$mode" ;;
   builds)  txt builds ;;
+  build-cancel) shift; txt build-cancel "$@" ;;  # a build that still waits: shipops build-cancel <n>
+  render|gpu-job) exec python3 - "$@" <<'SHIPOPS_RENDER_PY'
+__RENDER_CLIENT__
+SHIPOPS_RENDER_PY
+    ;;
+  run)     shift  # one command in a fresh checkout on a builder: shipops run <builder> [--ref <ref>] -- <cmd>
+    b="$1"; [ $# -ge 1 ] && shift; ref=main
+    while [ $# -gt 0 ]; do case "$1" in --ref) ref="$2"; shift 2 ;; --) shift; break ;; *) echo "unknown option $1 (the command goes after --)" >&2; exit 2 ;; esac; done
+    [ -n "$b" ] && [ $# -gt 0 ] || { echo 'usage: shipops run <builder> [--ref <tag|branch|sha>] -- <command>' >&2; exit 2; }
+    printf '%s' "$*" | txt run "$b" "$ref" ;;
+  build-log) shift  # the full log of a build: shipops build-log <n> [--tail N] [--follow]
+    n="$1"; [ -n "$n" ] && shift; tail=""; follow=""
+    while [ $# -gt 0 ]; do case "$1" in --tail) tail="$2"; shift 2 ;; --follow|-f) follow=1; shift ;; *) echo "unknown option $1" >&2; exit 2 ;; esac; done
+    [ -n "$n" ] || { echo 'usage: shipops build-log <number> [--tail N] [--follow]' >&2; exit 2; }
+    if [ -z "$follow" ]; then g build-log "$n" $tail | jq -r '.text // ("refused: " + (.error // "?"))'; exit; fi
+    seen=0
+    while :; do
+      out=$(g build-log "$n") || { printf '%s\n' "$out" | jq -r '.error // .' ; exit 1; }
+      printf '%s' "$out" | jq -r '.text' | tail -n +$((seen + 1)); seen=$(printf '%s' "$out" | jq -r '.text' | wc -l)
+      case "$(printf '%s' "$out" | jq -r '.state')" in queued|running) sleep 30 ;; *) exit 0 ;; esac
+    done ;;
   ops)     shift  # steward projects only: any ShipOps command, for any project, run on the ShipOps host
     [ $# -gt 0 ] || { echo "usage: shipops ops <shipops command ...>   (e.g. shipops ops list)" >&2; exit 2; }
     q=""; for a in "$@"; do q="$q '$(printf '%s' "$a" | sed "s/'/'\\\\''/g")'"; done   # quoted for the gate's shlex
@@ -126,14 +164,21 @@ usage: shipops merge <repo> <number> [<sha>]    merge a PR on the owner's word (
        shipops gitops-pr <topic>                send the commits in that clone as a GitOps PR (checked by the gate)
        shipops request <kind> "<what>" --why "<why>" [--change "<exact change>"]   host-side work for the operator
        shipops requests                         your requests and their state
+       shipops owner "<ask>" --kind <k> --action "<exact>"   put what only the owner can do on the owner's list
+       shipops scan                             what in this repo may not go public (secrets, private IPs, *.lan), with fixes
        shipops build <target> --ref <ref> [--check|--upload]   queue a build on a shared builder (project.yaml builds:)
+       shipops render --repo OWNER/REPO --rev SHA --asset NAME [--preview [--turntable]]
+       shipops gpu-job TARGET --rev SHA [--preview] [--set K=V]   a gpu_jobs: target on the lab GPU (capture, encode, ...)
+       shipops gpu-job status RUN [--wait] | fetch RUN DEST | log RUN | cancel RUN   (the same for shipops render)
        shipops builds                           your builds and where they are in the queue
+       shipops run <builder> [--ref <ref>] -- <cmd>   one command in a fresh checkout on a builder of yours
+       shipops build-log <n> [--tail N] [--follow]   the full log of a build (kept by ShipOps, also after a time-out)
        shipops publish                          on the owner's word ("publish <name>")
        shipops ops <command ...>                steward only: ShipOps for every project (ops list, ops show <p>, ...)
 USAGE
      exit 2 ;;
 esac
-"""
+""".replace("__RENDER_CLIENT__", Path(__file__).with_name("render_client.py").read_text())
 
 PROMPT_HOOK = r"""#!/bin/sh
 # shipops: Claude Code UserPromptSubmit hook. Logs the owner's "merge N" / "release X" / "publish <name>" / "run <command>" prompts at the gate (audit +
@@ -174,7 +219,10 @@ READONLY_BASH = [
 CLAUDE_SETTINGS = {
     "hooks": {"UserPromptSubmit": [{"hooks": [{"type": "command", "command": "/usr/local/bin/shipops-log-prompt"}]}]},
     # /tmp is a small RAM disk on project VMs: temp files of everything the agent runs (test databases...) go to disk
-    "env": {"TMPDIR": "/home/dev/.cache/tmp"},
+    "env": {"TMPDIR": "~/.cache/tmp"},
+    # sessions start in bypassPermissions (Settings agent.auto_mode): skip its one-time "are you sure" screen, which
+    # nobody is there to answer. Harmless when a project turns auto mode off.
+    "skipDangerousModePermissionPrompt": True,          # made absolute on the VM (adopted VMs have another home than /home/dev)
     "permissions": {
         "defaultMode": "acceptEdits",
         "allow": [f"Bash({c}:*)" for c in READONLY_BASH] + [

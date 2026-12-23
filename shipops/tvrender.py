@@ -4,12 +4,15 @@
   shipops tv tuning            pre-render the tuning loop (the image does this at build time)
   shipops tv check             one-shot GPU check against the built-in demo War Room; prints a JSON report
 
-Rendering  Playwright Chromium, 1280x720 (SHIPOPS_TV_WIDTH/HEIGHT; 1080p roughly halves the frames the page delivers), `--use-gl=angle --use-angle=vulkan` (gl-egl as the fallback). A software
+Rendering  Playwright Chromium, 720p standard or 1080p native, `--use-gl=angle --use-angle=vulkan` (gl-egl as the fallback). A software
            renderer (SwiftShader: ~0.7 fps for the War Room) is detected from the WebGL renderer string and the next
            GL mode is tried. Needs the NVIDIA ICD files in the image (Vulkan + EGL vendor JSON), see deploy/tv.
-Frames     CDP screencast (JPEG) into a pacer that writes the newest frame to ffmpeg at a constant rate (duplicates
-           when the page is slower, so the stream always runs in real time).
-Encoding   ffmpeg 7.1.x h264_nvenc 720p30 4 Mbps CBR, GOP = one segment, 2 s HLS segments (temp file + rename, so
+Frames     Tab capture (raw YUV from a helper tab, see tvtab) into a pacer that writes the next frame to ffmpeg at a
+           constant rate (duplicates when the page is slower, so the stream always runs in real time). If it does not
+           start within 20 s or dies: the CDP screencast (JPEG), about half the pictures at 1080p.
+Memory     Near the container's limit the capture starts afresh; if that does not help, the renderer exits and
+           `shipops tv serve` starts a new one behind the tuning loop. The pod stays.
+Encoding   ffmpeg 7.1.x h264_nvenc 720p30 4 Mbps or 1080p30 8 Mbps CBR, GOP = one segment, 2 s HLS segments (temp file + rename, so
            the server never hands out half-written segments), 6 in the list.
 Audio      the casters: the page calls window.shipopsTvSay(line, who) for each line; the renderer fetches the voice
            (/api/tv/voice, Kokoro) and a mixer writes 24 kHz mono PCM to ffmpeg through a pipe, paced on the same clock
@@ -20,6 +23,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import fcntl
 import io
 import json
 import os
@@ -28,21 +32,23 @@ import shutil
 import signal
 import subprocess
 import sys
+import struct
 import tempfile
+import termios
 import threading
 import time
 import urllib.parse
 import wave
 from array import array
-from collections import deque
+from collections import Counter, deque
 from pathlib import Path
 
+from . import tvtab
 from .tvstream import LIVE_PLAYLIST, TUNING_PLAYLIST, TvOptions, parse_playlist
 
 CHROMIUM_COMMON = [
     "--ignore-gpu-blocklist",                    # datacenter GPUs (Tesla) are often on the blocklist
     "--enable-gpu-rasterization",
-    "--disable-dev-shm-usage",                   # small /dev/shm in containers (k8s mounts a memory emptyDir anyway)
     "--disable-background-timer-throttling", "--disable-renderer-backgrounding",
     "--disable-backgrounding-occluded-windows",  # headless pages count as hidden: keep rAF at full speed
     "--hide-scrollbars",
@@ -51,9 +57,29 @@ SOFTWARE = ("swiftshader", "llvmpipe", "softpipe", "software", "basic render")
 RENDERER_JS = """() => { const c = document.createElement('canvas'); const gl = c.getContext('webgl2') || c.getContext('webgl');
   if (!gl) return null; const e = gl.getExtension('WEBGL_debug_renderer_info');
   return e ? gl.getParameter(e.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER); }"""
-FPS_JS = """(ms) => new Promise((done) => { let n = 0; const t0 = performance.now();
-  const f = () => { n++; if (performance.now() - t0 < ms) requestAnimationFrame(f); else done(n * 1000 / (performance.now() - t0)); };
-  requestAnimationFrame(f); })"""
+TRIANGLE_BUDGET = 300_000
+LONGEST_STILL_MS = 1000          # the check fails on a longer still in the finished video, whatever the profile
+FILM_TRIANGLES = 2_500_000       # the full-quality picture (kiosk URL with quality=full), shadow and depth passes included
+FPS_JS = """(ms) => new Promise((done) => {
+  const tv = window.__shipopsTV, first = tv?.frames, t0 = performance.now();
+  let callbacks = 0, frame;
+  function finish() {
+    clearTimeout(timeout);
+    cancelAnimationFrame(frame);
+    const last = window.__shipopsTV?.frames, seconds = (performance.now() - t0) / 1000;
+    const valid = tv === window.__shipopsTV && Number.isSafeInteger(first) && first >= 0 &&
+                  Number.isSafeInteger(last) && last >= first;
+    done({raf_fps: callbacks / seconds, draw_fps: valid ? (last - first) / seconds : null});
+  }
+  function count() {
+    callbacks++;
+    if (performance.now() - t0 < ms) frame = requestAnimationFrame(count);
+    else finish();
+  }
+  // Complete a sample even if the page stops scheduling animation callbacks.
+  const timeout = setTimeout(finish, ms + 500);
+  frame = requestAnimationFrame(count);
+})"""
 FONTS = ["/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf", "/usr/share/fonts/dejavu/DejaVuSansMono-Bold.ttf"]
 ICD_FILES = ["/usr/share/vulkan/icd.d/nvidia_icd.json", "/usr/share/glvnd/egl_vendor.d/10_nvidia.json"]
 
@@ -63,13 +89,28 @@ def gl_modes(gl: str) -> list[str]:
     return ["vulkan", "gl-egl"] if gl == "auto" else [gl]
 
 
-def chromium_args(mode: str, sound: bool = False) -> list[str]:
+def capture_methods(capture: str) -> list[str]:
+    """Pure: the ways to get pictures, in the order they are tried."""
+    return ["tab", "screencast"] if capture == "auto" else [capture]
+
+
+def roomy_shm(path: str = "/dev/shm", need: int = 256 << 20) -> bool:
+    """Pictures pass through shared memory (93 MB/s at 1080p): use the real one when it is big enough, not /tmp."""
+    try:
+        return shutil.disk_usage(path).total >= need
+    except OSError:
+        return False
+
+
+def chromium_args(mode: str, sound: bool = False, tab: tuple[int, int] | None = None, shm: bool = False) -> list[str]:
     """ANGLE on the GPU. Plain --use-gl=egl falls back to SwiftShader on NVIDIA in headless; ANGLE does not.
-    sound: the page plays into the TV's sound card (no click needed to start audio); else it is muted."""
+    sound: the page plays into the TV's sound card (no click needed to start audio); else it is muted.
+    tab: the picture size for tab capture. shm: /dev/shm is big enough (containers have 64 MiB by default)."""
     if mode not in ("vulkan", "gl-egl"):
         raise ValueError(f"unknown GL mode {mode!r}")
     audio = ["--autoplay-policy=no-user-gesture-required"] if sound else ["--mute-audio", "--autoplay-policy=no-user-gesture-required"]
-    return ["--use-gl=angle", f"--use-angle={mode}"] + CHROMIUM_COMMON + audio
+    return (["--use-gl=angle", f"--use-angle={mode}"] + CHROMIUM_COMMON + ([] if shm else ["--disable-dev-shm-usage"])
+            + (tvtab.chromium_flags(*tab) if tab else []) + audio)
 
 
 # --- the TV's sound card: a PulseAudio null sink the page plays into and ffmpeg records ----------------------------
@@ -156,28 +197,48 @@ def parec_args(server: str) -> list[str]:
             "--channels=2", "--latency-msec=40"]
 
 
+# Start at once: by default ffmpeg first analyses about four seconds of sound, and the pictures pile up meanwhile.
+NO_PROBE = ["-probesize", "32", "-analyzeduration", "0"]
+
+
 def audio_input(fd: int | None, pulse: str | None = None) -> list[str]:
     """Pure: the page's sound (the sound card, recorded by parec into pipe `fd`), the caster mixer's PCM on pipe
     `fd`, or a silent track."""
     if pulse and fd is not None:
-        return ["-f", "s16le", "-ar", "48000", "-ac", "2", "-thread_queue_size", "1024", "-i", f"pipe:{fd}"]
+        return [*NO_PROBE, "-f", "s16le", "-ar", "48000", "-ac", "2", "-thread_queue_size", "1024", "-i", f"pipe:{fd}"]
     if fd is None:
         return SILENCE
-    return ["-f", "s16le", "-ar", str(VOICE_RATE), "-ac", "1", "-thread_queue_size", "1024", "-i", f"pipe:{fd}"]
+    return [*NO_PROBE, "-f", "s16le", "-ar", str(VOICE_RATE), "-ac", "1", "-thread_queue_size", "1024", "-i", f"pipe:{fd}"]
 
 
-def ffmpeg_args(opts: TvOptions, out: Path, audio_fd: int | None = None, pulse: str | None = None) -> list[str]:
-    """Live: JPEG frames on stdin at a constant rate + the casters (or silence) -> HLS in `out`."""
+def picture_input(opts: TvOptions, pix_fmt: str | None) -> tuple[list[str], str]:
+    """Pure: the pictures on stdin and the filter for them. pix_fmt: raw pictures of the channel's size from tab
+    capture (Chromium gives BT.709, limited range); None: JPEGs from the screencast (full range)."""
     w, h = opts.width, opts.height
-    return [opts.ffmpeg, "-hide_banner", "-loglevel", "warning", "-nostats",
-            "-f", "image2pipe", "-thread_queue_size", "64", "-framerate", str(opts.fps), "-c:v", "mjpeg", "-i", "pipe:0",
-            *audio_input(audio_fd, pulse),
-            "-map", "0:v", "-map", "1:a", "-shortest",
-            "-vf", f"scale={w}:{h}:force_original_aspect_ratio=decrease:in_range=full:out_range=limited,"   # JPEG = full range
-                  f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,format=yuv420p",
+    if pix_fmt:
+        keep = "nv12" if (pix_fmt, opts.encoder) == ("nv12", "h264_nvenc") else "yuv420p"
+        return ([*NO_PROBE, "-f", "rawvideo", "-pix_fmt", pix_fmt, "-video_size", f"{w}x{h}", "-framerate", str(opts.fps),
+                 "-thread_queue_size", str(opts.fps), "-i", "pipe:0"],        # one second: the encoder's own start
+                f"setparams=range=tv:colorspace=bt709:color_primaries=bt709:color_trc=bt709,format={keep}")
+    return (["-f", "image2pipe", "-thread_queue_size", "64", "-framerate", str(opts.fps), "-c:v", "mjpeg", "-i", "pipe:0"],
+            f"scale={w}:{h}:force_original_aspect_ratio=decrease:in_range=full:out_range=limited,"
+            f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,format=yuv420p")
+
+
+def ffmpeg_args(opts: TvOptions, out: Path, audio_fd: int | None = None, pulse: str | None = None,
+                pix_fmt: str | None = None, resume: bool = False, sound_later: float = 0) -> list[str]:
+    """Live: pictures on stdin at a constant rate + the casters (or silence) -> HLS in `out`.
+    resume: go on with the playlist of an earlier ffmpeg (next number, a discontinuity).
+    sound_later: s of silence before the sound, as the pictures take longer. ffmpeg adds it: sound written ahead of
+    the pictures (0.1 s is enough) makes ffmpeg 7.1 stop reading raw pictures for ten seconds at the start."""
+    keep = "12" if opts.profile == "relay" else "6"
+    pictures, look = picture_input(opts, pix_fmt)
+    return [opts.ffmpeg, "-hide_banner", "-loglevel", "warning", "-nostats", *pictures, *audio_input(audio_fd, pulse),
+            "-map", "0:v", "-map", "1:a", "-shortest", "-vf", look,
+            *(["-af", f"adelay={round(1000 * sound_later)}:all=1"] if sound_later and audio_fd is not None else []),
             *video_encoder_args(opts), *AUDIO,
-            "-f", "hls", "-hls_time", str(opts.segment), "-hls_list_size", "6", "-hls_delete_threshold", "6",
-            "-hls_flags", "delete_segments+independent_segments+temp_file",
+            "-f", "hls", "-hls_time", str(opts.segment), "-hls_list_size", keep, "-hls_delete_threshold", keep,
+            "-hls_flags", "delete_segments+independent_segments+temp_file" + ("+append_list" if resume else ""),
             "-hls_segment_filename", str(out / "seg_%05d.ts"), str(out / LIVE_PLAYLIST)]
 
 
@@ -210,13 +271,37 @@ def tuning_sound(seconds: int = 8) -> list[str]:
     return ["-f", "lavfi", "-i", f"aevalsrc=exprs='{left}|{right}':s=48000:d={seconds}"]
 
 
-def tuning_args(opts: TvOptions, out: Path, font: str | None, seconds: int = 8) -> list[str]:
+def recognition_filter(font: str) -> str:
+    """Present the field guide at the clip's native size inside a 1080p slate."""
+    filters = ["fps=30", "scale=896:504", "setsar=1", "pad=1920:1080:152:288:color=0x0b1116",
+               "drawbox=x=152:y=265:w=896:h=3:color=0xffc857:t=fill",
+               "drawbox=x=152:y=824:w=1616:h=1:color=0x37454d:t=fill"]
+    for label, x, y, size, color in (
+        ("SHIPOPS   /   THE TOKEN WARS   /   2028", 152, 175, 29, "ffc857"),
+        ("RECORDED PATROL", 1136, 315, 29, "a0b5c5"),
+        ("R-28", 1136, 392, 104, "eff3eb"),
+        ("Recon rover at the", 1136, 578, 32, "d2dce1"),
+        ("outpost checkpoint.", 1136, 628, 32, "d2dce1"),
+        ("ESTABLISHING UPLINK TO THE WAR ROOM", 152, 864, 32, "eff3eb"),
+        ("SHIPOPS TV", 1536, 867, 26, "ffc857"),
+    ):
+        filters.append(f"drawtext=fontfile={font}:text='{label}':fontsize={size}:fontcolor=0x{color}:x={x}:y={y}")
+    return ",".join(filters + ["format=yuv420p"])
+
+
+def tuning_args(opts: TvOptions, out: Path, font: str | None, seconds: int = 8, film: Path | None = None) -> list[str]:
     """The tuning loop: same size, rate, GOP, profile and audio layout as the live stream, CPU-encoded once."""
     gop = str(opts.fps * opts.segment)
-    return [opts.ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
-            "-f", "lavfi", "-i", f"color=c=0x0d1117:s={opts.width}x{opts.height}:r={opts.fps}:d={seconds}",
+    if film and font and opts.profile in ("native", "relay"):
+        seconds = 6  # two complete shots, exactly three HLS segments
+        source = ["-stream_loop", "-1", "-i", str(film)]
+        filters = recognition_filter(font)
+    else:
+        source = ["-f", "lavfi", "-i", f"color=c=0x0d1117:s={opts.width}x{opts.height}:r={opts.fps}:d={seconds}"]
+        filters = tuning_filter(opts, font)
+    return [opts.ffmpeg, "-y", "-hide_banner", "-loglevel", "error", *source,
             *tuning_sound(seconds),
-            "-filter_complex", f"[0:v]{tuning_filter(opts, font)}[v]", "-map", "[v]", "-map", "1:a", "-t", str(seconds),
+            "-filter_complex", f"[0:v]{filters}[v]", "-map", "[v]", "-map", "1:a", "-t", str(seconds),
             "-c:v", "libx264", "-preset", "veryfast", "-profile:v", "high", "-b:v", opts.bitrate, "-maxrate", opts.bitrate,
             "-bufsize", double_rate(opts.bitrate), "-g", gop, "-keyint_min", gop, "-sc_threshold", "0", "-bf", "0", *AUDIO,
             "-f", "hls", "-hls_time", str(opts.segment), "-hls_list_size", "0", "-hls_playlist_type", "vod",
@@ -243,15 +328,96 @@ def frames_due(t0: float, now: float, fps: int, sent: int, burst: int | None = N
     return max(0, min(due, burst if burst is not None else fps))
 
 
+def page_rates(sample: dict, suffix: str = "") -> dict:
+    """Keep page_fps compatible with older kiosks without a direct draw counter."""
+    raf, draw = sample["raf_fps"], sample["draw_fps"]
+    page = draw if draw is not None else raf
+    return {"page_fps" + suffix: round(page, 1), "raf_fps" + suffix: round(raf, 2),
+            "draw_fps" + suffix: round(draw, 2) if draw is not None else None}
+
+
 def verdict(report: dict, fps_target: int) -> dict:
     """Pure: the check's pass/fail from the measured report."""
     gpu = not is_software(report.get("renderer"))
     seg = report.get("segments", 0) >= 1 and report.get("segment_bytes", 0) > 10_000
-    fps_ok = (report.get("page_fps") or 0) >= fps_target * 0.8
-    problems = ([] if gpu else ["Chromium uses a software renderer (check the ICD files and NVIDIA_DRIVER_CAPABILITIES)"]) + \
-               ([] if seg else ["no HLS segment was produced (see ffmpeg errors above)"]) + \
-               ([] if fps_ok else [f"page renders below {int(fps_target * 0.8)} fps"])
-    return {"gpu": gpu, "segment_ok": seg, "fps_ok": fps_ok, "ok": gpu and seg, "problems": problems}
+    native = report.get("profile") in ("native", "relay")
+    # Legacy reports only have page_fps. An explicitly missing counter in a
+    # new report must never let a fast callback loop certify a native stream.
+    draw = report.get("draw_fps", report.get("page_fps"))
+    size_ok = (report.get("canvas_width"), report.get("canvas_height")) == (1920, 1080)
+    peak = report.get("peak_triangles")
+    budget = FILM_TRIANGLES if report.get("film") else TRIANGLE_BUDGET
+    budget_ok = peak < budget if type(peak) is int and peak > 0 else None
+    problems = []
+    if not gpu:
+        problems.append("Chromium uses a software renderer (check the ICD files and NVIDIA_DRIVER_CAPABILITIES)")
+    if not seg:
+        problems.append("no HLS segment was produced (see ffmpeg errors above)")
+    if report.get("ffmpeg_exit", 0):
+        problems.append("ffmpeg exited with an error")
+    if report.get("film") and report.get("film_level") != 2:
+        problems.append("full quality was too slow here: the page dropped effects to keep its frame rate")
+    if (report.get("longest_still_ms") or 0) > LONGEST_STILL_MS:
+        problems.append(f"the picture stood still for {report['longest_still_ms'] / 1000:.1f} s")
+    if native:
+        fresh = min(draw or 0, report.get("fresh_fps") or 0)
+        fps_ok = fresh >= .95 * fps_target and report.get("repeat_pct", 100) <= 5
+        if "fresh_fps" not in report:
+            problems.append("the new pictures in the finished video could not be counted")
+        if not size_ok:
+            problems.append("expected a 1920 by 1080 War Room canvas")
+        if draw is None:
+            problems.append("War Room draw counter missing or reset during capture")
+        elif not fps_ok:
+            problems.append("native needs at least 95% drawn and fresh frames and at most 5% repeats")
+        if not report.get("direct"):
+            problems.append("TV renderer is missing or not in direct broadcast mode")
+        if budget_ok is False:
+            problems.append(f"War Room reached {peak} triangles (budget below {budget})")
+    else:
+        fps_ok = (draw or 0) >= fps_target * .8
+    ok = not problems
+    if not native and not fps_ok:  # The standard profile only warns about frame rate.
+        problems.append("War Room draw counter unavailable" if draw is None else f"page renders below {int(fps_target * .8)} fps")
+    return {"gpu": gpu, "segment_ok": seg, "fps_ok": fps_ok, "ok": ok, "problems": problems,
+            "canvas_1080p": size_ok, "triangle_budget": budget, "triangle_budget_ok": budget_ok}
+
+
+class PictureQueue:
+    """One frame of jitter tolerance. Drop stale frames before decoding their JPEGs."""
+
+    def __init__(self):
+        self.pending = deque(maxlen=2)
+        self.last = None
+        self.got = self.fresh = self.dropped = 0
+        self.trace: dict | None = None               # the check's times
+
+    def push(self, encoded, stamp=None):
+        self.got += 1
+        if self.trace is not None and stamp is not None:
+            self.trace.setdefault("captured", []).append(stamp)
+        if len(self.pending) == self.pending.maxlen:
+            self.dropped += 1
+        self.pending.append(encoded)
+
+    def take(self):
+        if self.pending:
+            self.last = base64.b64decode(self.pending.popleft())
+            self.fresh += 1
+        return self.last
+
+    def settle(self) -> None:
+        """The stream starts now. Two pictures at most are waiting, so none is too old."""
+
+
+def picture_rates(stats: dict) -> dict:
+    # Use only the active capture interval. Browser and encoder teardown can take seconds.
+    elapsed = max(.001, stats.get("elapsed", 0))
+    sent, fresh = stats.get("frames_out", 0), stats.get("fresh", 0)
+    return {"capture_fps": round(stats.get("frames_in", 0) / elapsed, 2),
+            "fed_fps": round(fresh / elapsed, 2), "frames_out": sent,
+            "fed_repeats": max(0, sent - fresh), "fed_repeat_pct": round(100 * max(0, sent - fresh) / sent, 2) if sent else 100,
+            "dropped": stats.get("dropped", 0)}
 
 
 # --- caster audio -------------------------------------------------------------------------------------------------
@@ -289,24 +455,36 @@ def pcm_from_wav(data: bytes, rate: int = VOICE_RATE) -> bytes:
 
 
 class Mixer:
-    """The stream's audio: caster lines one after another, silence between them. Thread-safe. Rook cuts in when the
-    line on air still has more than `cut_after` seconds to go (otherwise he follows it); Vera waits her turn.
-    Lines queued for longer than `stale` seconds are dropped (the moment has passed)."""
+    """The stream's audio: lines one after another, silence between them. Thread-safe. The page decides who speaks
+    next (airtime.js); here a line that has started is always finished. A correspondent goes before a machine that is
+    still waiting. Lines queued for longer than `stale` seconds are dropped (the moment has passed)."""
 
-    def __init__(self, rate: int = VOICE_RATE, cut_after: float = 3.0, stale: float = 12.0, clock=time.monotonic):
-        self.rate, self.cut_after, self.stale, self.clock = rate, cut_after, stale, clock
+    def __init__(self, rate: int = VOICE_RATE, stale: float = 12.0, clock=time.monotonic):
+        self.rate, self.stale, self.clock = rate, stale, clock
         self._lock = threading.Lock()
         self._cur, self._pos = b"", 0
-        self._queue: deque = deque()
+        self._queue: deque[tuple[float, bytes, str]] = deque()
         self.spoken = 0
 
-    def add(self, pcm: bytes, who: str = "ROOK") -> None:
+    def drop_waiting(self, who: str | None = None) -> None:
+        """Forget lines nobody has heard yet (only `who`'s when given). The line on air goes on."""
         with self._lock:
-            if who == "ROOK":
-                self._queue.clear()
-                if (len(self._cur) - self._pos) / 2 / self.rate > self.cut_after:
-                    self._cur, self._pos = b"", 0
-            self._queue.append((self.clock(), pcm + GAP))
+            self._queue = deque(item for item in self._queue if who and item[2] != who)
+
+    def add(self, pcm: bytes, who: str = "ROOK") -> float:
+        """Seconds until the line ends, including other voices ahead of it."""
+        with self._lock:
+            now = self.clock()
+            self._queue = deque(item for item in self._queue if now - item[0] <= self.stale)
+            ahead = len(self._cur) - self._pos
+            ahead += sum(len(data) for _, data, _ in self._queue)
+            self._queue.append((now, pcm + GAP, who))
+            return (ahead + len(pcm)) / (2 * self.rate)
+
+    def silence(self) -> None:
+        with self._lock:
+            self._cur, self._pos = b"", 0
+            self._queue.clear()
 
     def busy(self) -> bool:
         with self._lock:
@@ -322,7 +500,8 @@ class Mixer:
                         self._queue.popleft()
                     if not self._queue:
                         break
-                    self._cur, self._pos = self._queue.popleft()[1], 0
+                    _, self._cur, _ = self._queue.popleft()
+                    self._pos = 0
                     self.spoken += 1
                 take = self._cur[self._pos:self._pos + need]
                 self._pos += len(take)
@@ -366,7 +545,9 @@ def make_tuning(opts: TvOptions, out: Path) -> None:
     tmp = Path(tempfile.mkdtemp(prefix=".tuning-", dir=out.parent))
     font = next((f for f in FONTS if os.path.isfile(f)), None)
     try:
-        r = subprocess.run(tuning_args(opts, tmp, font), capture_output=True, text=True, timeout=600)
+        film = Path(__file__).parent / "web/static/tv/patrol.mp4"
+        args = tuning_args(opts, tmp, font, film=film if film.is_file() else None)
+        r = subprocess.run(args, capture_output=True, text=True, timeout=600)
         if r.returncode != 0 and font:          # ffmpeg without drawtext/freetype: no text, still a tuning loop
             r = subprocess.run(tuning_args(opts, tmp, None), capture_output=True, text=True, timeout=600)
         if r.returncode != 0:
@@ -388,8 +569,10 @@ async def open_browser(pw, opts: TvOptions, pulse: str | None = None):
     pulse: the TV's sound card; the page plays into it."""
     modes = gl_modes(opts.gl)
     env = {**os.environ, "PULSE_SERVER": pulse} if pulse else None
+    tab = (opts.width, opts.height) if "tab" in capture_methods(opts.capture) else None
     for i, mode in enumerate(modes):
-        browser = await pw.chromium.launch(channel=launch_channel(opts.browser_channel), args=chromium_args(mode, bool(pulse)),
+        args = chromium_args(mode, bool(pulse), tab, roomy_shm())
+        browser = await pw.chromium.launch(channel=launch_channel(opts.browser_channel), args=args,
                                            env=env, ignore_default_args=["--mute-audio"] if pulse else None)   # Playwright mutes by default
         page = await browser.new_page()
         renderer = await page.evaluate(RENDERER_JS)
@@ -406,6 +589,8 @@ async def open_kiosk(browser, opts: TvOptions, url: str, mixer: Mixer | None = N
     ctx = await browser.new_context(viewport={"width": opts.width, "height": opts.height}, device_scale_factor=1,
                                     extra_http_headers=opts.headers() or None)
     page = await ctx.new_page()
+    delay = 4000 if opts.profile == "relay" else 0
+    await page.add_init_script(script=f"window.__shipopsTVFPS = {int(opts.fps)}; window.__shipopsLead = {delay};")
     if mixer is not None:
         await page.expose_function("shipopsTvSay", caster_hook(page, url, mixer))
     seen: list[str] = []                                              # why the War Room did not start, if it doesn't
@@ -424,16 +609,37 @@ def caster_hook(page, kiosk_url: str, mixer: Mixer):
     """window.shipopsTvSay(line, who) in the page: fetch the voice in the background and queue it on the mixer."""
     state = {"said": 0, "quiet": 0, "last_log": 0.0}
 
-    async def fetch(line: str, who: str) -> None:
+    sequence = 0
+
+    async def hook(line, who="ROOK"):
+        # The page fires this promise without blocking the render loop. Return
+        # the duration so a cached response cannot outrun a cold human voice.
+        nonlocal sequence
+        if who in ("HOLD", "STOP"):
+            # HOLD drops a voice that is still being prepared. Only STOP, when
+            # the viewer's page ends, may silence one that is already talking.
+            sequence += 1
+            if who == "STOP":
+                mixer.silence()
+            else:
+                mixer.drop_waiting()
+            return 0
+        if who not in ("ROOK", "VERA", "MACHINE") or not isinstance(line, str) or not line.strip():
+            return 0
+        turn = sequence
+        if who != "MACHINE":
+            mixer.drop_waiting("MACHINE")
         try:
-            r = await page.request.get(voice_url(kiosk_url, who, line), timeout=25_000)
+            r = await page.request.get(voice_url(kiosk_url, who, line[:240]), timeout=10_000)
             if r.status == 200:
                 pcm = pcm_from_wav(await r.body())
-                mixer.add(pcm, who)
+                if turn != sequence:
+                    return 0
+                duration = mixer.add(pcm, who)
                 state["said"] += 1
                 if state["said"] == 1:
                     log(f"casters on air ({who}: {len(pcm) / 2 / mixer.rate:.1f}s)")
-                return
+                return duration
             state["quiet"] += 1
             why = r.headers.get("x-shipops-voice", str(r.status))
         except Exception as exc:  # noqa: BLE001 - one silent line, the stream goes on
@@ -443,93 +649,352 @@ def caster_hook(page, kiosk_url: str, mixer: Mixer):
             state["last_log"] = time.time()
             log(f"no voice for a caster line ({why}); {state['said']} spoken, {state['quiet']} silent so far")
 
-    def hook(line, who="ROOK"):
-        if isinstance(line, str) and line.strip():
-            asyncio.get_running_loop().create_task(fetch(line[:240], str(who or "ROOK").upper()))
+        return 0
+
     return hook
 
 
-async def capture(page, opts: TvOptions, out: Path, stop: asyncio.Event, stats: dict, mixer: Mixer | None = None,
-                  pulse: str | None = None) -> int:
-    """Screencast -> pacer -> ffmpeg (+ the mixer's audio through a pipe) until `stop` is set, the page crashes or
-    ffmpeg exits. Returns ffmpeg's code."""
-    out.mkdir(parents=True, exist_ok=True)
-    afd_r = afd_w = None
-    rec = None
-    if mixer is not None or pulse:
-        afd_r, afd_w = os.pipe()
-    try:
-        proc = await asyncio.create_subprocess_exec(*ffmpeg_args(opts, out, afd_r, pulse), stdin=asyncio.subprocess.PIPE,
-                                                    pass_fds=(afd_r,) if afd_r is not None else ())
-    finally:
-        if afd_r is not None:
-            os.close(afd_r)
-    audio_stop, audio = threading.Event(), None
-    cdp = await page.context.new_cdp_session(page)
-    latest: dict = {"jpg": None}
-    stats.update(frames_in=0, frames_out=0)
-    first = asyncio.Event()
-    loop = asyncio.get_running_loop()
+class CastSource:
+    """Pictures by CDP screencast: JPEGs, one devtools round trip each."""
+    name, pix_fmt = "screencast", None
+    sound_later = 0.14                               # s from the page's sound to its picture reaching ffmpeg (measured)
 
-    def on_frame(params):
-        latest["jpg"] = base64.b64decode(params["data"])
-        stats["frames_in"] += 1
-        first.set()
-        loop.create_task(cdp.send("Page.screencastFrameAck", {"sessionId": params["sessionId"]}))
+    def __init__(self, page, opts: TvOptions):
+        self.page, self.opts, self.queue, self.failed = page, opts, PictureQueue(), ""
 
-    cdp.on("Page.screencastFrame", on_frame)
-    page.on("crash", lambda *_: stop.set())
-    await cdp.send("Page.startScreencast", {"format": "jpeg", "quality": 80, "maxWidth": opts.width,
-                                            "maxHeight": opts.height, "everyNthFrame": 1})
-    try:
-        await asyncio.wait_for(first.wait(), timeout=30)
-        t0, sent = loop.time(), 0
-        stats["t0"] = time.time()
-        if pulse:                                          # from the first picture on: sound and picture start together
-            rec = subprocess.Popen(parec_args(pulse), stdout=afd_w, stderr=subprocess.DEVNULL)
-            os.close(afd_w)
-            afd_w = None
-        elif afd_w is not None:                            # loop.time() is time.monotonic(): one clock for both
-            audio = threading.Thread(target=pump_audio, args=(afd_w, mixer, audio_stop, t0), daemon=True)
-            audio.start()
-        rate_at, rate_in = loop.time(), stats["frames_in"]
-        while not stop.is_set() and proc.returncode is None:
-            if loop.time() - rate_at >= RATE_EVERY:          # how smooth the picture really is (new frames per second)
-                log(frame_rate_line(stats["frames_in"] - rate_in, loop.time() - rate_at, opts.fps))
-                rate_at, rate_in = loop.time(), stats["frames_in"]
-            n = frames_due(t0, loop.time(), opts.fps, sent)
-            for _ in range(n):
-                proc.stdin.write(latest["jpg"])
-            sent += n
-            stats["frames_out"] = sent
-            await proc.stdin.drain()
-            await asyncio.sleep(max(0.0, t0 + sent / opts.fps - loop.time()))
-    except (BrokenPipeError, ConnectionResetError):
-        log("ffmpeg closed its input")
-    finally:
+    def take(self, at=None):
+        return self.queue.take()                     # these carry no drawing number: the next one, whatever it shows
+
+    async def start(self) -> None:
+        self.cdp = await self.page.context.new_cdp_session(self.page)
+        first, loop = asyncio.Event(), asyncio.get_running_loop()
+
+        def on_frame(params):
+            self.queue.push(params["data"], params.get("metadata", {}).get("timestamp"))
+            first.set()
+            loop.create_task(self.cdp.send("Page.screencastFrameAck", {"sessionId": params["sessionId"]}))
+
+        self.cdp.on("Page.screencastFrame", on_frame)
+        await self.cdp.send("Page.startScreencast", {
+            "format": "jpeg", "quality": 90 if self.opts.profile in ("native", "relay") else 80,
+            "maxWidth": self.opts.width, "maxHeight": self.opts.height, "everyNthFrame": 1})
+        await first.wait()
+
+    async def close(self) -> None:
         try:
-            await cdp.send("Page.stopScreencast")
+            await asyncio.wait_for(self.cdp.send("Page.stopScreencast"), 5)
         except Exception:  # noqa: BLE001 - the page may be gone already
             pass
-        if proc.stdin and not proc.stdin.is_closing():
-            proc.stdin.close()
-        audio_stop.set()                                   # then EOF on the audio pipe, so ffmpeg can finish
-        if audio is not None:
-            await asyncio.to_thread(audio.join, 1)
-        if afd_w is not None:
-            os.close(afd_w)
-        if rec is not None:
-            rec.terminate()
-            try:
-                await asyncio.to_thread(rec.wait, 2)
-            except subprocess.TimeoutExpired:
-                rec.kill()
+
+
+def make_source(method: str, page, opts: TvOptions):
+    if method == "tab":
+        return tvtab.TabSource(page.context.browser, page, opts.width, opts.height, log)
+    return CastSource(page, opts)
+
+
+START_LIMIT = {"tab": 20, "screencast": 30}      # s until the first picture
+
+
+async def start_source(methods: list[str], page, opts: TvOptions, stats: dict, make=make_source):
+    """The first method that gives a picture; the ones that do not are taken off `methods`. stats: which and why."""
+    while methods:
+        method = methods[0]
+        source, why = make(method, page, opts), ""
         try:
-            await asyncio.wait_for(proc.wait(), timeout=15)
+            await asyncio.wait_for(source.start(), START_LIMIT[method])
+            note = f" ({stats['capture_reason']})" if stats.get("capture_reason") else ""
+            stats["capture"] = method
+            log(f"pictures by {method}{note}")
+            return source
         except asyncio.TimeoutError:
-            proc.kill()
-            await proc.wait()
-    return proc.returncode or 0
+            why = f"no picture within {START_LIMIT[method]} s"
+        except Exception as exc:  # noqa: BLE001 - the next method may work
+            why = f"{type(exc).__name__}: {str(exc).splitlines()[0][:200] if str(exc) else ''}"
+        await source.close()
+        give_up(methods, method, f"did not start: {why}", stats)
+    raise RuntimeError(f"no pictures from the page ({stats.get('capture_reason')})")
+
+
+def give_up(methods: list[str], method: str, why: str, stats: dict) -> None:
+    methods.remove(method)
+    stats["capture_reason"] = f"{method} capture {why}"
+    log(stats["capture_reason"] + (f"; falling back to {methods[0]}" if methods else "; no other method left"))
+
+
+# --- memory ------------------------------------------------------------------------------------------------------
+CGROUP = Path("/sys/fs/cgroup")
+MEMORY_SHARE = 0.75                                  # of the container's limit: 2.25 of 3 GiB
+MEMORY_AGAIN = 60.0                                  # s: over the limit again this soon = the capture is not the cause
+
+
+def memory_now(root: Path = CGROUP) -> tuple[int, int] | None:
+    """(bytes in use, bytes allowed) of this container, without file cache the kernel can drop. In the TV pod that is
+    the browser, ffmpeg and ShipOps, shared memory included: what the OOM killer counts. None: no limit to keep to."""
+    try:
+        limit = (root / "memory.max").read_text().strip()
+        if limit == "max":
+            return None
+        stat = dict(line.split() for line in (root / "memory.stat").read_text().splitlines())
+        used = int((root / "memory.current").read_text())
+        return max(0, used - int(stat["inactive_file"]) - int(stat["active_file"])), int(limit)
+    except (OSError, ValueError, KeyError):
+        return None
+
+
+def memory_action(memory: tuple[int, int] | None, method: str, since_renewed: float) -> str:
+    """Pure: '' (fine), 'renew' (start tab capture afresh: Chromium lets go of its pictures) or 'exit' (a new
+    renderer: the page itself grew, or renewing did not help)."""
+    if memory is None or memory[0] < memory[1] * MEMORY_SHARE:
+        return ""
+    return "renew" if method == "tab" and since_renewed > MEMORY_AGAIN else "exit"
+
+
+# --- pictures and sound into ffmpeg --------------------------------------------------------------------------------
+STALE = 10.0                                         # s without a new picture before asking the page whether it draws
+STUCK = 20.0                                         # s ffmpeg may take for one picture
+DRAWN_JS = "() => window.__shipopsTV?.frames ?? null"
+
+
+async def page_draws(page) -> bool:
+    """Is the War Room still drawing? A page that hangs is not the capture's fault (another method will not help)."""
+    try:
+        a = await asyncio.wait_for(page.evaluate(DRAWN_JS), 5)
+        await asyncio.sleep(1)
+        return a is None or await asyncio.wait_for(page.evaluate(DRAWN_JS), 5) != a
+    except Exception:  # noqa: BLE001 - hung or gone
+        return False
+
+
+def write_all(fd: int, data) -> None:
+    view = memoryview(data)
+    while view:
+        view = view[os.write(fd, view):]
+
+
+def unread(fd: int) -> int:
+    """Bytes in the pipe that its reader has not taken yet."""
+    return struct.unpack("i", fcntl.ioctl(fd, termios.FIONREAD, b"\0\0\0\0"))[0]
+
+
+def tally(stats: dict, source) -> None:
+    """Add a finished source's counts (a capture can have several, one after another)."""
+    q = source.queue
+    for key, n in (("frames_in", q.got), ("fresh", q.fresh), ("dropped", q.dropped)):
+        stats[key] = stats.get(key, 0) + n
+
+
+class Feed:
+    """One ffmpeg with its pictures and sound, until stop, ffmpeg's end, or the pictures' end. `end` says why:
+    stopped | ffmpeg | source | memory."""
+
+    def __init__(self, source, page, opts: TvOptions, out: Path, stop: asyncio.Event, stats: dict,
+                 mixer: Mixer | None, pulse: str | None, memory=memory_now):
+        self.source, self.page, self.opts, self.out, self.stop, self.stats = source, page, opts, out, stop, stats
+        self.mixer, self.pulse, self.memory = mixer, pulse, memory
+        self.end = self.why = ""
+        self.renewed = float("-inf")
+
+    def finish(self, end: str, why: str = "") -> None:
+        if not self.end:
+            self.end, self.why = end, why
+
+    async def renew(self) -> None:
+        """A fresh start of the capture behind the running ffmpeg; the last picture stays on air meanwhile."""
+        self.stats["renewed"] = self.stats.get("renewed", 0) + 1
+        try:
+            await asyncio.wait_for(self.source.renew(), START_LIMIT["tab"])
+        except Exception as exc:  # noqa: BLE001
+            return self.finish("source", f"did not start again: {type(exc).__name__}: {str(exc)[:200]}")
+        self.renewed = asyncio.get_running_loop().time()
+
+    async def watch(self, every: float = 2.0) -> None:
+        """The capture's health and the container's memory."""
+        loop = asyncio.get_running_loop()
+        seen, seen_at = -1, loop.time()
+        while not self.end:
+            await asyncio.sleep(every)
+            source = self.source
+            if source.failed:
+                return self.finish("source", f"died: {source.failed}")
+            if source.queue.fresh != seen:
+                seen, seen_at = source.queue.fresh, loop.time()
+            elif loop.time() - seen_at > STALE:
+                seen_at = loop.time()
+                if await page_draws(self.page):
+                    return self.finish("source", f"died: no new picture for {STALE:.0f} s while the page draws")
+                log("no new picture: the page does not draw either")
+            memory = self.memory()
+            if memory:
+                self.stats["memory_peak_mb"] = max(self.stats.get("memory_peak_mb", 0), memory[0] >> 20)
+            action = memory_action(memory, source.name, loop.time() - self.renewed)
+            if action:
+                text = f"memory {memory[0] >> 20} MiB of {memory[1] >> 20} MiB"
+                if action == "exit":
+                    return self.finish("memory", text)
+                log(f"{text}: starting the capture afresh")
+                await self.renew()
+                seen, seen_at = -1, loop.time()
+
+    async def run(self, resume: bool = False) -> int:
+        """Returns ffmpeg's exit code."""
+        opts, stats, loop = self.opts, self.stats, asyncio.get_running_loop()
+        sound = self.mixer is not None or bool(self.pulse)
+        vr, vw = os.pipe()
+        ar, aw = os.pipe() if sound else (None, None)
+        try:
+            fcntl.fcntl(vw, fcntl.F_SETPIPE_SZ, 1 << 20)          # a raw 1080p picture is 3 MB: fewer wake-ups
+        except OSError:
+            pass                                                   # over the user's pipe quota: only slower
+        audio_stop, audio, rec, watcher, proc = threading.Event(), None, None, None, None
+        t0 = None
+        sent = 0
+        trace = self.source.queue.trace = stats.get("trace")
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *ffmpeg_args(opts, self.out, ar, self.pulse, self.source.pix_fmt, resume, self.source.sound_later), stdin=vr,
+                pass_fds=(ar,) if sound else ())
+            os.close(vr)
+            vr = None
+            if sound:
+                os.close(ar)
+                ar = None
+            watcher = asyncio.create_task(self.watch())
+
+            async def write(picture) -> None:
+                begun = loop.time()
+                job = asyncio.ensure_future(asyncio.to_thread(write_all, vw, picture))
+                done, _ = await asyncio.wait({job}, timeout=STUCK)
+                if not done:
+                    log(f"ffmpeg took no picture for {STUCK:.0f} s: stopping it")
+                    if proc.returncode is None:
+                        proc.kill()                                 # breaks the pipe, so the writer returns
+                stats["slowest_write_ms"] = max(stats.get("slowest_write_ms", 0), round(1000 * (loop.time() - begun)))
+                await job
+
+            # The clock starts when ffmpeg reads: until then pictures would only pile up and be thrown away.
+            await write(self.source.take(loop.time()))
+            sent = 1
+            while unread(vw) and proc.returncode is None and not self.stop.is_set():
+                await asyncio.sleep(0.005)
+            self.source.queue.settle()
+            t0 = loop.time()
+            stats["on_air"] = True
+            if self.pulse:                                         # sound and pictures start together
+                rec = subprocess.Popen(parec_args(self.pulse), stdout=aw, stderr=subprocess.DEVNULL)
+                os.close(aw)
+                aw = None
+            elif sound:                                            # loop.time() is time.monotonic(): one clock for both
+                audio = threading.Thread(target=pump_audio, args=(aw, self.mixer, audio_stop, t0), daemon=True)
+                audio.start()
+            rate_at, rate_in = t0, self.total_fresh()
+            while not self.stop.is_set() and proc.returncode is None and not self.end:
+                now = loop.time()
+                if now - rate_at >= RATE_EVERY:                    # how smooth the picture really is
+                    log(frame_rate_line(self.total_fresh() - rate_in, now - rate_at, opts.fps))
+                    rate_at, rate_in = now, self.total_fresh()
+                n = frames_due(t0, now, opts.fps, sent, burst=3)
+                for _ in range(n):
+                    before = self.source.queue.fresh
+                    picture = self.source.take(t0 + sent / opts.fps)    # by the stream's time, also when catching up
+                    if trace is not None and self.source.queue.fresh != before:
+                        trace.setdefault("fed", []).append(loop.time())
+                    await write(picture)
+                    sent += 1
+                await asyncio.sleep(max(0.0, t0 + sent / opts.fps - loop.time()))
+        except (BrokenPipeError, ConnectionResetError):
+            log("ffmpeg closed its input")
+        finally:
+            self.finish("stopped" if self.stop.is_set() else "ffmpeg")
+            stats["elapsed"] = stats.get("elapsed", 0) + (loop.time() - t0 if t0 is not None else 0)
+            stats["frames_out"] = stats.get("frames_out", 0) + sent
+            if watcher is not None:
+                watcher.cancel()
+                await asyncio.gather(watcher, return_exceptions=True)
+            os.close(vw)
+            audio_stop.set()                                       # then EOF on the audio pipe, so ffmpeg can finish
+            if audio is not None:
+                await asyncio.to_thread(audio.join, 1)
+            for fd in (vr, ar, aw):
+                if fd is not None:
+                    os.close(fd)
+            if rec is not None:
+                rec.terminate()
+                try:
+                    await asyncio.to_thread(rec.wait, 2)
+                except subprocess.TimeoutExpired:
+                    rec.kill()
+            await self.source.close()
+            tally(stats, self.source)
+            if proc is not None:
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=15)
+                except asyncio.TimeoutError:
+                    proc.kill()
+                    await proc.wait()
+        return proc.returncode or 0
+
+    def total_fresh(self) -> int:
+        return self.stats.get("fresh", 0) + self.source.queue.fresh
+
+
+TAB_DIED = "tab-capture-died"                        # in the workdir: a crash must not repeat with every new renderer
+TAB_REST = 600.0                                     # s before tab capture is tried again after one
+
+
+def rest(diary: Path, why: str) -> None:
+    try:
+        diary.parent.mkdir(parents=True, exist_ok=True)
+        diary.write_text(why)
+    except OSError as exc:
+        log(f"could not note it for the next renderer: {exc}")
+
+
+def recently(diary: Path, within: float = TAB_REST) -> float | None:
+    """Seconds since the file was written, if that is not long ago."""
+    try:
+        ago = time.time() - diary.stat().st_mtime
+    except OSError:
+        return None
+    return max(0.0, ago) if ago < within else None
+
+
+async def capture(page, opts: TvOptions, out: Path, stop: asyncio.Event, stats: dict, mixer: Mixer | None = None,
+                  pulse: str | None = None, make=make_source, feed=Feed) -> int:
+    """Pictures and sound -> ffmpeg -> HLS until `stop` is set, the page crashes or ffmpeg exits. When the capture
+    dies the next method takes over with a new ffmpeg on the same playlist. Returns ffmpeg's code."""
+    out.mkdir(parents=True, exist_ok=True)
+    methods, resume, lost = capture_methods(opts.capture), False, []
+    diary = Path(opts.workdir) / TAB_DIED
+    ago = recently(diary)
+    if len(methods) > 1 and ago is not None:
+        give_up(methods, "tab", f"ended the last renderer {ago:.0f} s ago", stats)
+
+    def gone(*_) -> None:                                  # serve starts a new renderer
+        if not stop.is_set():
+            lost.append(True)
+            log("the browser or the War Room page is gone")
+            if stats.get("capture") == "tab":
+                rest(diary, "the browser ended during tab capture\n")
+            stop.set()
+    page.on("crash", gone)
+    page.on("close", gone)
+    while True:
+        source = await start_source(methods, page, opts, stats, make)
+        run = feed(source, page, opts, out, stop, stats, mixer, pulse)
+        code = await run.run(resume)
+        if run.end == "source" and not stop.is_set():
+            give_up(methods, source.name, run.why, stats)
+            if methods:
+                resume = True
+                continue
+            return code or 1
+        if run.end == "memory":
+            log(f"{run.why}: the renderer starts over")
+            if source.name == "tab":                       # a fresh start did not help: let the next one rest it too
+                rest(diary, "tab capture did not free its memory\n")
+            return code or 1
+        return code or int(bool(lost))
 
 
 async def render(opts: TvOptions) -> int:
@@ -557,7 +1022,7 @@ async def render(opts: TvOptions) -> int:
     finally:
         if card:
             card[0].kill()
-    return 0 if stop.is_set() else (rc or 1)        # an exit without being asked to stop is a failure
+    return rc if stop.is_set() else (rc or 1)       # an exit without being asked to stop is a failure
 
 
 def render_main(opts: TvOptions) -> int:
@@ -598,37 +1063,171 @@ def start_demo_dashboard() -> int:
     raise RuntimeError("demo dashboard did not start")
 
 
+# The number of the drawn picture as 20 black or white squares in the corner, written by the same statement that counts
+# the picture. It goes through the capture, the encoder and the segments, so the finished video itself says how many
+# different pictures it shows. Only the check adds it.
+STRIP_JS = """() => { const tv = window.__shipopsTV; if (!tv || !Number.isSafeInteger(tv.frames)) return false;
+  const c = document.createElement('canvas'); c.width = 320; c.height = 16;
+  c.style.cssText = 'position:fixed;left:0;top:0;width:320px;height:16px;z-index:2147483647';
+  document.body.append(c); const x = c.getContext('2d'); let n = tv.frames;
+  const drawn = window.__shipopsDrawn = [];
+  const show = () => { if (drawn.push(performance.now()) > 40000) drawn.shift();
+    for (let i = 0; i < 20; i++) { x.fillStyle = n >> i & 1 ? '#fff' : '#000'; x.fillRect(i * 16, 0, 16, 16); } };
+  Object.defineProperty(tv, 'frames', {configurable: true, get: () => n, set: (v) => { n = v; show(); }}); show(); return true; }"""
+STRIP_ROW = 640                                      # bytes per picture: 320 x 2 grey pixels from the strip's middle
+KEEP_SEGMENTS = 90                                   # of the finished video, for the count (three minutes)
+
+
+def strip_numbers(rows: bytes) -> list[int]:
+    """Pure: the picture numbers in the decoded strip."""
+    return [sum(1 << i for i in range(20) if rows[at + i * 16 + 8] > 127)
+            for at in range(0, len(rows) - STRIP_ROW + 1, STRIP_ROW)]
+
+
+def video_rates(numbers: list[int], fps: int) -> dict:
+    """Pure: new pictures per second and repeats in a finished constant-rate video."""
+    if not numbers:
+        return {}
+    shown = Counter(numbers)
+    new, run, longest = len(shown), 1, 1
+    for a, b in zip(numbers, numbers[1:]):
+        run = run + 1 if a == b else 1
+        longest = max(longest, run)
+    return {"video_pictures": len(numbers), "fresh_fps": round(new * fps / len(numbers), 2),
+            "repeat_pct": round(100 * (len(numbers) - new) / len(numbers), 2),
+            "longest_still_ms": round(1000 * (longest - 1) / fps),
+            "drawings_unused": max(shown) - min(shown) + 1 - new, "drawings_twice": sum(n > 1 for n in shown.values()),
+            "out_of_order": sum(b < a for a, b in zip(numbers, numbers[1:]))}
+
+
+def spacing(times: list[float]) -> dict | None:
+    """Pure: ms between neighbours (times in seconds, in order): median, 95th percentile, longest."""
+    gaps = sorted(1000 * (b - a) for a, b in zip(times, times[1:]))
+    if not gaps:
+        return None
+    return {"median": round(gaps[len(gaps) // 2], 1), "p95": round(gaps[min(len(gaps) - 1, len(gaps) * 95 // 100)], 1),
+            "longest": round(gaps[-1], 1)}
+
+
+def trace_report(trace: dict, drawn: list[float]) -> dict:
+    """Pure: the spacing at each step from the drawing to ffmpeg. `copied`: the first picture of each drawing (tab
+    capture). drawings_missed: drawings the capture never gave; the rest of the unused ones were dropped here."""
+    copied = sorted(trace.get("copied", []), key=lambda c: c[0])      # posts can overtake each other
+    out = {f"{step}_ms": spacing(times) for step, times in
+           (("drawn", drawn), ("captured", sorted(trace.get("captured", []))), ("copied", [at for at, _ in copied]),
+            ("fed", trace.get("fed", [])))}
+    numbers = [n for _, n in copied]
+    known = [n for n in numbers if n is not None]
+    if numbers:
+        out["marks_unread"] = len(numbers) - len(known)
+    if known:                                          # the mark counts to 4095 and starts again
+        out["drawings_missed"] = sum(max(0, (b - a) % 4096 - 1) for a, b in zip(known, known[1:]))
+    return out
+
+
+def keep_segments(live: Path, kept: Path) -> None:
+    """Hold on to finished segments that ffmpeg will delete (hard links; the oldest go)."""
+    kept.mkdir(parents=True, exist_ok=True)
+    try:
+        listed = parse_playlist((live / LIVE_PLAYLIST).read_text())
+    except OSError:
+        return
+    for seg in listed:
+        try:
+            os.link(live / seg.uri, kept / seg.uri)
+        except OSError:                                # kept already, or gone
+            pass
+    for old in sorted(kept.glob("seg_*.ts"))[:-KEEP_SEGMENTS]:
+        old.unlink()
+
+
+def count_video(ffmpeg: str, kept: Path, fps: int) -> dict:
+    rows = b""
+    for seg in sorted(kept.glob("seg_*.ts")):
+        rows += subprocess.run([ffmpeg, "-loglevel", "error", "-i", str(seg), "-map", "0:v", "-fps_mode", "passthrough",
+                                "-vf", "crop=320:2:0:7,format=gray", "-f", "rawvideo", "-"],
+                               stdout=subprocess.PIPE, timeout=60).stdout
+    return video_rates(strip_numbers(rows), fps)
+
+
+def cpu_seconds(root: Path = CGROUP) -> float | None:
+    try:
+        return int((root / "cpu.stat").read_text().split("usage_usec", 1)[1].split()[0]) / 1e6
+    except (OSError, ValueError, IndexError):
+        return None
+
+
 async def check(opts: TvOptions, seconds: int) -> dict:
+    """The channel's own path (browser, capture method, sound card, encoder, segments) for `seconds`, measured."""
     from playwright.async_api import async_playwright
-    report: dict = {"encoder": opts.encoder, **ffmpeg_facts(opts.ffmpeg),
-                    "icd_files": {f: os.path.isfile(f) for f in ICD_FILES},
+    report: dict = {"encoder": opts.encoder, "profile": opts.profile, "size": f"{opts.width}x{opts.height}",
+                    **ffmpeg_facts(opts.ffmpeg), "icd_files": {f: os.path.isfile(f) for f in ICD_FILES},
                     "nvidia_driver_capabilities": os.environ.get("NVIDIA_DRIVER_CAPABILITIES", "")}
     url = opts.kiosk_url or f"http://127.0.0.1:{start_demo_dashboard()}/#/war?broadcast=1"
     report["kiosk"] = "custom" if opts.kiosk_url else "built-in demo War Room"
-    out = Path(opts.workdir) / "check"
-    shutil.rmtree(out, ignore_errors=True)
-    stop, stats = asyncio.Event(), {}
-    async with async_playwright() as pw:
-        browser, mode, renderer = await open_browser(pw, opts)
-        report.update(gl=mode, renderer=renderer)
-        try:
-            mixer = Mixer()
-            page = await open_kiosk(browser, opts, url, mixer)
-            await asyncio.sleep(8)                                    # the War Room settles its auto quality
-            report["page_fps_idle"] = round(await page.evaluate(FPS_JS, 5000), 1)
-            task = asyncio.create_task(capture(page, opts, out, stop, stats, mixer))
-            await asyncio.sleep(3)
-            report["page_fps"] = round(await page.evaluate(FPS_JS, 5000), 1)   # while capturing + encoding
-            await asyncio.sleep(max(0, seconds - 8))
-            stop.set()
-            report["ffmpeg_exit"] = await task
-        finally:
-            await browser.close()
-    took = max(0.001, time.time() - stats.get("t0", time.time()))
-    report["capture_fps"] = round(stats.get("frames_in", 0) / took, 1)        # distinct frames from the page
-    segs = sorted(out.glob("seg_*.ts")) if out.is_dir() else []
+    out, kept = Path(opts.workdir) / "check", Path(opts.workdir) / "check-kept"
+    for folder in (out, kept):
+        shutil.rmtree(folder, ignore_errors=True)
+    stop, stats, task = asyncio.Event(), {"trace": {}}, None
+    drawn: list[float] = []
+    card = start_pulse(Path(opts.workdir))
+    pulse = card[1] if card else None
+    try:
+        async with async_playwright() as pw:
+            browser, mode, renderer = await open_browser(pw, opts, pulse)
+            report.update(gl=mode, renderer=renderer, sound="page" if pulse else "casters")
+            try:
+                mixer = None if pulse else Mixer()
+                page = await open_kiosk(browser, opts, with_sound(url) if pulse else url, mixer)
+                await asyncio.sleep(8)                                # the War Room settles its auto quality
+                strip = await page.evaluate(STRIP_JS)
+                report.update(page_rates(await page.evaluate(FPS_JS, 5000), "_idle"))
+                task = asyncio.create_task(capture(page, opts, out, stop, stats, mixer, pulse))
+
+                async def wait(length: float) -> None:
+                    end = time.monotonic() + length
+                    while time.monotonic() < end and not task.done():
+                        keep_segments(out, kept)
+                        await asyncio.sleep(min(1, max(0, end - time.monotonic())))
+
+                for _ in range(80):                                   # a fallback can take its time to start
+                    if task.done() or stats.get("on_air"):
+                        break
+                    await asyncio.sleep(1)
+                await page.evaluate("() => { if (window.__shipopsDrawn) window.__shipopsDrawn.length = 0; }")
+                cpu, began = cpu_seconds(), time.monotonic()
+                await wait(3)
+                report.update(page_rates(await page.evaluate(FPS_JS, 5000)))   # while capturing + encoding
+                await wait(max(0, seconds - 8))
+                if cpu is not None:
+                    report["cpu_cores"] = round((cpu_seconds() - cpu) / (time.monotonic() - began), 2)
+                report.update(await page.evaluate("""() => {
+                  const c = document.querySelector('#war canvas'), tv = window.__shipopsTV;
+                  return {canvas_width: c?.width, canvas_height: c?.height, direct: !!tv?.direct, film: !!tv?.film, film_level: tv?.level,
+                          peak_triangles: tv?.peakTriangles, peak_calls: tv?.peakCalls};
+                }"""))
+                drawn = [ms / 1000 for ms in await page.evaluate("() => window.__shipopsDrawn ?? []")]
+                stop.set()
+                report["ffmpeg_exit"] = await task
+            except Exception as exc:
+                if task and task.done() and not task.cancelled() and task.exception() is None:
+                    raise RuntimeError(f"the renderer ended during {stats.get('capture')} capture "
+                                       f"(exit {task.result()}): {str(exc)[:150]}") from exc
+                raise
+            finally:
+                await browser.close()
+    finally:
+        if card:
+            card[0].kill()
+    keep_segments(out, kept)
+    report.update(picture_rates(stats))
+    report.update(trace_report(stats["trace"], drawn))
+    report.update({k: stats[k] for k in ("capture", "capture_reason", "renewed", "memory_peak_mb", "slowest_write_ms") if k in stats})
+    segs = sorted(kept.glob("seg_*.ts"))
     listed = parse_playlist((out / LIVE_PLAYLIST).read_text()) if (out / LIVE_PLAYLIST).is_file() else []
     report.update(segments=len(segs), listed=len(listed), segment_bytes=segs[0].stat().st_size if segs else 0)
+    if strip:
+        report.update(await asyncio.to_thread(count_video, opts.ffmpeg, kept, opts.fps))
     report.update(verdict(report, opts.fps))
     return report
 
@@ -641,7 +1240,25 @@ def check_main(opts: TvOptions, seconds: int, json_only: bool) -> int:
     if not json_only:
         print(f"renderer   {report.get('renderer')}  (gl {report.get('gl')}){'  SOFTWARE' if not report.get('gpu') else ''}")
         print(f"fps        page {report.get('page_fps_idle')} idle / {report.get('page_fps')} while encoding, "
-              f"capture {report.get('capture_fps')}")
+              f"captured {report.get('capture_fps')}, fed to ffmpeg {report.get('fed_fps')}")
+        print(f"capture    {report.get('capture')}" + (f"  ({report['capture_reason']})" if report.get("capture_reason") else ""))
+        print(f"video      {report.get('fresh_fps')} new pictures/s in the finished {report.get('size')} video, "
+              f"repeats {report.get('repeat_pct')}%, longest still {report.get('longest_still_ms')} ms, "
+              f"out of order {report.get('out_of_order')}")
+        for step, what in (("drawn", "between drawings"), ("captured", "between captured pictures"),
+                           ("copied", "between new drawings captured"), ("fed", "between new pictures given to ffmpeg")):
+            gap = report.get(step + "_ms")
+            if gap:
+                print(f"spacing    {gap['median']} ms median, {gap['p95']} p95, {gap['longest']} longest  {what}")
+        print(f"drawings   {report.get('drawings_unused')} never shown, {report.get('drawings_twice')} shown twice or more"
+              + (f"; {report.get('drawings_missed')} never captured, {report['marks_unread']} marks not readable"
+                 if "marks_unread" in report else ""))
+        print(f"cost       {report.get('cpu_cores')} cores, memory peak {report.get('memory_peak_mb')} MiB, "
+              f"capture renewed {report.get('renewed', 0)} times")
+        print(f"draw fps   {report.get('draw_fps_idle')} idle / {report.get('draw_fps')} while encoding, "
+              f"rAF {report.get('raf_fps_idle')} idle / {report.get('raf_fps')} while encoding")
+        print(f"canvas     {report.get('canvas_width')} x {report.get('canvas_height')}, "
+              f"peak triangles {report.get('peak_triangles')}, below {report.get('triangle_budget')}: {report.get('triangle_budget_ok')}")
         print(f"encoder    {report.get('encoder')}  ({report.get('ffmpeg')}; nvenc listed: {report.get('nvenc_listed')})")
         print(f"segments   {report.get('segments')} written, first {report.get('segment_bytes')} bytes")
         print(f"icd files  {report.get('icd_files')}")

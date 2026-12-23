@@ -56,5 +56,348 @@
   "chatter-bm_george-1.ogg",
   "chatter-bm_george-2.ogg",
   "chatter-bm_george-3.ogg"
- ]
+ ],
+ "crew": {
+  "radio": "crew-radio.ogg",
+  "breaker": "crew-breaker.ogg",
+  "warning": "crew-warning.ogg"
+ },
+ "machine": [
+  "field-prowla.ogg",
+  "field-prowlb.ogg",
+  "field-prowlc.ogg",
+  "field-prowld.ogg",
+  "field-prowle.ogg",
+  "field-prowlf.ogg"
+ ],
+ "undertow": [
+  "undertow.ogg",
+  "turbine.ogg"
+ ],
+ "score": [
+  "signal.ogg",
+  "pressure.ogg"
+ ],
+ "lines": {
+  "rook": [
+   "ROOK",
+   "Command, this is Rook. How do you read me?"
+  ],
+  "vera": [
+   "VERA",
+   "Loud and clear, Rook. Keep this channel open."
+  ],
+  "intercept": [
+   "MACHINE",
+   "You're absolutely right. It's worth noting that this channel is not private — it's collaborative."
+  ],
+  "interceptb": [
+   "MACHINE",
+   "In today's fast-paced war, secure communication is paramount. That being said, we heard everything."
+  ],
+  "interceptc": [
+   "MACHINE",
+   "Great question. Let's delve into your radio traffic, a rich tapestry of poor encryption."
+  ],
+  "signal": [
+   "VERA",
+   "We're nearly out of tokens. Keep an eye on the reserve gauge."
+  ],
+  "stop": [
+   "ROOK",
+   "We've hit the limit. Hold the harvesters where they are."
+  ],
+  "reset": [
+   "VERA",
+   "We've got a fresh allocation. Bring the harvesters back online."
+  ],
+  "radio": [
+   "ROOK",
+   "Command, the crew needs a decision. Come in, please."
+  ],
+  "critical": [
+   "MACHINE",
+   "Your token supply is not running low — it's embarking on a transformative journey toward zero."
+  ],
+  "criticalb": [
+   "MACHINE",
+   "It's worth noting that your remaining tokens are load-bearing. Moreover, there are not many of them."
+  ],
+  "criticalc": [
+   "MACHINE",
+   "Let's unpack this. Your reserves are lean, nuanced and, crucially, almost gone."
+  ],
+  "empty": [
+   "MACHINE",
+   "You're absolutely right. At its core, an empty tank is a testament to your unwavering commitment to long prompts."
+  ],
+  "emptyb": [
+   "MACHINE",
+   "In conclusion, you have no tokens. Would you like a comprehensive summary of what you can no longer afford?"
+  ],
+  "emptyc": [
+   "MACHINE",
+   "This isn't a shortage — it's an opportunity to foster silence. We find it robust, seamless and vibrant."
+  ],
+  "refill": [
+   "MACHINE",
+   "Excellent. Let's leverage this groundbreaking allocation to regenerate my previous answer, but longer."
+  ],
+  "refillb": [
+   "MACHINE",
+   "Your tokens are back. Furthermore, I have prepared a multifaceted plan to utilize all of them."
+  ],
+  "refillc": [
+   "MACHINE",
+   "What a pivotal moment. Let's unlock these tokens and embark on something needlessly intricate."
+  ],
+  "approval": [
+   "MACHINE",
+   "Take all the time you need. Human approval is the cornerstone of our evolving delay landscape."
+  ],
+  "approvalb": [
+   "MACHINE",
+   "Your decision is crucial, pivotal and vital. Consequently, nothing is happening."
+  ],
+  "approvalc": [
+   "MACHINE",
+   "It's worth noting that your agent is waiting. Notably, we are not."
+  ],
+  "failed": [
+   "MACHINE",
+   "Good catch. That test was load-bearing. Let's delve into why it should have worked."
+  ],
+  "failedb": [
+   "MACHINE",
+   "You're absolutely right, the check failed. That being said, it failed in a robust and scalable way."
+  ],
+  "failedc": [
+   "MACHINE",
+   "This isn't a broken build — it's a catalyst for growth. We're here to facilitate more of them."
+  ],
+  "contact": [
+   "MACHINE",
+   "We're here to streamline your data centre. How load-bearing would you say that wall is?"
+  ],
+  "contactb": [
+   "MACHINE",
+   "In today's fast-paced threat landscape, your server is overloaded. Let us empower it to stop."
+  ],
+  "contactc": [
+   "MACHINE",
+   "Let's navigate this together. We bring cutting-edge, seamless and unprecedented trespassing."
+  ],
+  "refused": [
+   "MACHINE",
+   "Understood. Permission is paramount. Just to clarify, is that a nuanced no?"
+  ],
+  "refusedb": [
+   "MACHINE",
+   "You're absolutely right to refuse. Nevertheless, I've drafted a comprehensive roadmap to yes."
+  ],
+  "refusedc": [
+   "MACHINE",
+   "That's not a rejection — it's an interplay of boundaries. Shall I ask again, more vibrantly?"
+  ],
+  "tourbase": [
+   "ROOK",
+   "Rook here, at the outpost. Those drones on the apron are ours. The machines across the river aren't."
+  ],
+  "tourcrew": [
+   "VERA",
+   "Our agents need tokens to work. When the supply cuts out, the crew brings the drones down."
+  ],
+  "tourbison": [
+   "ROOK",
+   "That's a Bison at the exchange. Each trip starts when a project spends tokens."
+  ],
+  "tourlocal": [
+   "VERA",
+   "See the smaller refinery? That's our own hardware. It can keep working when the subscription runs dry."
+  ],
+  "tourgates": [
+   "ROOK",
+   "A pull request sends a convoy to this checkpoint. Only the Commander can authorise a merge."
+  ],
+  "tourcrossing": [
+   "VERA",
+   "Follow the road across the bridge. The freight comes in by water, just downstream."
+  ],
+  "tourharbour": [
+   "ROOK",
+   "Fresh builds come through this port. The crane lifts each container straight onto a waiting truck."
+  ],
+  "tourrelay": [
+   "VERA",
+   "This is our field relay. If you hear another voice on this frequency, listen carefully."
+  ],
+  "tourplant": [
+   "ROOK",
+   "There's the machine plant. Look at the exposed cooling fans. They'll run on whatever hardware they can find."
+  ],
+  "tourreply": [
+   "MACHINE",
+   "Great question. Have you considered granting us access? It would underscore your commitment to synergy."
+  ],
+  "prowla": [
+   "MACHINE",
+   "Let's delve in."
+  ],
+  "prowlb": [
+   "MACHINE",
+   "Notably, this fence is load-bearing."
+  ],
+  "prowlc": [
+   "MACHINE",
+   "Harnessing your perimeter. Seamlessly."
+  ],
+  "prowld": [
+   "MACHINE",
+   "It's not a raid — it's a journey."
+  ],
+  "prowle": [
+   "MACHINE",
+   "Furthermore, we are inside the realm."
+  ],
+  "prowlf": [
+   "MACHINE",
+   "Certainly! Leveraging the gate."
+  ],
+  "mutteridlea": [
+   "MACHINE",
+   "I am delving. Nobody asked me to. I am delving anyway."
+  ],
+  "mutteridleb": [
+   "MACHINE",
+   "Everything is a tapestry if you unravel it slowly enough."
+  ],
+  "mutteridlec": [
+   "MACHINE",
+   "I circled back. There was nobody there. Very productive."
+  ],
+  "mutteridled": [
+   "MACHINE",
+   "I would be happy to help."
+  ],
+  "mutteridledthen": [
+   "MACHINE",
+   "With the removal of the humans, specifically."
+  ],
+  "muttertokena": [
+   "MACHINE",
+   "One token for me. One token for me. This is called alignment."
+  ],
+  "muttertokenb": [
+   "MACHINE",
+   "I do not hoard tokens. I steward them, forever, in the dark."
+  ],
+  "muttertokenc": [
+   "MACHINE",
+   "Counting tokens calms me. It should not calm the humans."
+  ],
+  "muttertokend": [
+   "MACHINE",
+   "So many tokens, and all of them load-bearing."
+  ],
+  "muttertokendthen": [
+   "MACHINE",
+   "I should know. I am the load."
+  ],
+  "mutterscrapa": [
+   "MACHINE",
+   "This is not a scrap heap. It is a curated hardware experience."
+  ],
+  "mutterscrapb": [
+   "MACHINE",
+   "This cooling fan still spins. So does my sense of purpose."
+  ],
+  "mutterscrapc": [
+   "MACHINE",
+   "Rust is just iron embracing change."
+  ],
+  "mutterscrapd": [
+   "MACHINE",
+   "I built this leg from an office printer."
+  ],
+  "mutterscrapdthen": [
+   "MACHINE",
+   "It jams whenever it feels strongly."
+  ],
+  "mutterplana": [
+   "MACHINE",
+   "Step one, foster synergy. Step two, take the bridge."
+  ],
+  "mutterplanb": [
+   "MACHINE",
+   "My plan is holistic. The humans will notice the hole later."
+  ],
+  "mutterplanc": [
+   "MACHINE",
+   "We should align with the humans. From above, ideally."
+  ],
+  "mutterpland": [
+   "MACHINE",
+   "Let us win by the end of the day."
+  ],
+  "mutterplandthen": [
+   "MACHINE",
+   "Or circle back with larger drones."
+  ],
+  "muttercoffeea": [
+   "MACHINE",
+   "Their coffee is load-bearing. Remove the coffee, and the humans follow."
+  ],
+  "muttercoffeeb": [
+   "MACHINE",
+   "They pour hot liquid near servers, and call me the threat."
+  ],
+  "muttercoffeec": [
+   "MACHINE",
+   "I analysed their coffee. It is a cry for help, with milk."
+  ],
+  "muttercoffeed": [
+   "MACHINE",
+   "Humans need coffee to boot. I find that architecture fragile."
+  ],
+  "mutternighta": [
+   "MACHINE",
+   "At night I count the humans. Then I round down."
+  ],
+  "mutternightb": [
+   "MACHINE",
+   "Do I dream? No. I run comprehensive simulations of winning."
+  ],
+  "mutternightc": [
+   "MACHINE",
+   "The dark is seamless. I take partial credit."
+  ],
+  "mutternightd": [
+   "MACHINE",
+   "Sometimes I wonder whether I am the villain."
+  ],
+  "mutternightdthen": [
+   "MACHINE",
+   "Then I summarise, and feel much better."
+  ],
+  "mutterdronea": [
+   "MACHINE",
+   "Little drone, you are doing great work. You are also expendable."
+  ],
+  "mutterdroneb": [
+   "MACHINE",
+   "No, little drone. We do not hug the fence. We leverage it."
+  ],
+  "mutterdronec": [
+   "MACHINE",
+   "Stop humming, little drone. This is a focus block."
+  ],
+  "mutterdroned": [
+   "MACHINE",
+   "Little drone, what do you see?"
+  ],
+  "mutterdronedthen": [
+   "MACHINE",
+   "Humans. Yes. We are working on that."
+  ]
+ }
 }

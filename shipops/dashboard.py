@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -22,7 +23,7 @@ STAGES = ["Idea", "VM up", "Building", "PR open", "Deployed", "Public"]
 STATIC = Path(__file__).parent / "web" / "static"
 
 # War Room building per project: keyword rules first, else a stable pick from the pool by name. Override with
-# extra.building (from project.yaml `building:`).
+# the building in project.yaml on the default branch or the existing registry choice.
 BUILDING_RULES = [
     (("brisket", "bbq", "cook", "kitchen", "smoke"), "factory"),
     (("miles", "card", "finance", "money", "bank"), "vault"),
@@ -72,7 +73,8 @@ WORKING_WINDOW = 1800          # a login lost within 30 min of the agent working
 def working(x: dict, now: float | None = None) -> bool:
     """Pure: is the project's agent doing a job (a turn in progress, or busy in the last 30 minutes)?"""
     turns = int(x.get("agents") or 0) - int(x.get("agents_waiting") or 0)
-    recent = (now or time.time()) - float(x.get("last_activity") or 0) < WORKING_WINDOW
+    at = x.get("last_activity")
+    recent = type(at) in (int, float) and 0 <= (time.time() if now is None else now) - at < WORKING_WINDOW
     return turns > 0 or recent
 
 
@@ -81,10 +83,19 @@ def login_alert(row: dict, now: float | None = None) -> bool:
     time; an idle VM that is logged out is asked for the login when work starts there (change / Start session).
     OpenCode projects need no Claude login."""
     x = row.get("extra") or {}
-    return x.get("login") in ("needs_login", "wrong_auth") and row.get("harness") != "opencode" and working(x, now)
+    if x.get("login") not in ("needs_login", "wrong_auth") or row.get("harness") not in (None, "claude"):
+        return False
+    if x.get("provider") not in (None, "claude") or x.get("probe_ok") is False:
+        return False
+    if x.get("power") == "OFF" or row.get("state") == "cold":
+        return False
+    from . import tv
+    now = time.time() if now is None else now
+    return all(k not in x or tv.fresh(x[k], now) for k in ("login_at", "probe_at")) and working(x, now)
 
 
 def project_view(row: dict) -> dict:
+    from . import tv
     x = row.get("extra") or {}
     stage, pct = stage_and_percent(row)
     waiting = []
@@ -102,13 +113,13 @@ def project_view(row: dict) -> dict:
         "cluster": row.get("cluster"), "size": row.get("size"),
         "idea": x.get("idea"), "runs_on": x.get("runs_on") or ("OpenCode host" if x.get("runs_on_host") else None), "drift": x.get("host_drift") or [], "llm": x.get("llm"), "access": x.get("access"),
         "busyness": x.get("busyness", "idle"), "load": x.get("load"), "mem_pct": x.get("mem_pct"),
-        "agents": x.get("agents", 0), "agents_waiting": min(x.get("agents_waiting", 0), x.get("agents", 0)), "login": x.get("login"), "login_expires": x.get("login_expires"), "login_alert": alert,
+        "agents": x.get("agents", 0), "agents_waiting": min(x.get("agents_waiting", 0), x.get("agents", 0)), "login": x.get("login"), "login_expires": x.get("login_expires"), "login_alert": alert, "login_idle": tv.login_idle(x, time.time()),
         "login_link": f"/l/{x['login_code']}" if shortlink.fresh(x) else None,   # never the full URL in the API
         "can_login": bool(row.get("vm_ext_id") and row.get("repo") and not x.get("adopted")
                           and x.get("login") not in ("ok", "renew_soon")),     # the page offers Log in (VM woken if off)
         "can_session": bool(row.get("vm_ext_id") and row.get("repo") and not x.get("adopted")),
         "session_url": x.get("session_url"), "links": x.get("links") or {}, "tokens": x.get("tokens"),
-        "building": building_kind(row["name"], x.get("building")), "waiting": waiting,
+        "building": building_kind(row["name"], x.get("declared_building") or x.get("building")), "waiting": waiting,
         "needs_pending": x.get("needs_pending") or [],
         "commits_today": x.get("commits_today", 0), "ci": x.get("ci"), "pipeline": None,
         "parked": row.get("state") == "imported" and not x.get("deployed") and not row.get("vm_ext_id"),   # existing code, nothing runs, no VM
@@ -171,12 +182,12 @@ DEMO = [
      "cluster": "a", "updated": time.time() - 600,
      "extra": {"idea": "This dashboard", "todo_done": 5, "todo_total": 9, "busyness": "light", "agents": 2, "agents_waiting": 1,
                "login": "ok", "runs_on": "core", "tokens": 260000}},
-    {"name": "wheel-forge", "owner": "work", "discreet": True, "harness": "opencode", "model": "glm-5.3", "state": "active",
+    {"name": "wheel-forge", "owner": "work", "harness": "opencode", "model": "glm-5.3", "state": "active",
      "cluster": "b", "updated": time.time() - 900,
      "extra": {"idea": "SDK build pipeline", "todo_done": 3, "todo_total": 12, "busyness": "overloaded",
                "load": 9.4, "agents": 4, "runs_on": "vm-only", "tokens": 190000}},
     {"name": "smokehouse", "owner": "personal", "harness": "claude", "model": "opus", "state": "warm",
-     "updated": time.time() - 86400, "extra": {"idea": "PitOps smoker control", "deployed": True, "runs_on": "edge",
+     "updated": time.time() - 86400, "extra": {"idea": "Smoker control", "deployed": True, "runs_on": "edge",
                                                 "busyness": "idle", "tokens": 980000}},
     {"name": "race-wall", "owner": "personal", "harness": "claude", "model": "opus", "state": "cold",
      "updated": time.time() - 3 * 86400, "extra": {"idea": "GT7 race engineer", "public": True, "runs_on": "core",
@@ -294,13 +305,12 @@ def build_app(registry_path: str | None = None, demo: bool = False, pipeline_col
             pipes = demo_pipelines()
             views = [with_pipeline(project_view(r), pipes.get(r["name"])) for r in DEMO]
             style = owner_style(None, [v.get("owner") for v in views])
-            for v, r in zip(views, DEMO):
-                v.update(owner_label=style[v["owner"]]["label"], owner_tone=style[v["owner"]]["tone"], discreet=bool(r.get("discreet")))
+            for v in views:
+                v.update(owner_label=style[v["owner"]]["label"], owner_tone=style[v["owner"]]["tone"])
             return views, [], []
         reg = registrymod.Registry(registry_path)
         live = [r for r in reg.all() if r["state"] != "retired"]
         s = _pipeline_settings()[0]
-        discreet = set((s.get("tv.discreet_owners") if s else None) or [])
         views = [with_pipeline(project_view(r), pipelines.get(r)) for r in live]
         from . import requests as reqmod
         open_req: dict[str, list] = {}
@@ -310,27 +320,33 @@ def build_app(registry_path: str | None = None, demo: bool = False, pipeline_col
             v["requests"] = open_req.get(v["name"], [])
         style = owner_style(s, [v.get("owner") for v in views])
         for v in views:
-            v["discreet"] = v.get("owner") in discreet
             v.update(owner_label=style.get(v.get("owner"), {}).get("label"), owner_tone=style.get(v.get("owner"), {}).get("tone"))
         return views, reg.images(), reg.audit_log(limit=80)
 
     # --- live pipeline: collected in the background, at most once per poll interval per project -----------------
-    pipe_box: dict = {}
+    settings_box: dict = {}
+    settings_lock = threading.Lock()
 
     def _pipeline_settings():
-        """Settings + GitHub App client, loaded once; no settings = every stage skipped with the reason."""
-        if "s" not in pipe_box:
-            from . import config as cfg, gate
+        """Publish settings and their GitHub client factory together for the page and feed workers.
+
+        Settings are also saved outside this process (`shipops settings set`, through the gate), so the files are
+        looked at each time and read again when they changed. A file caught half written keeps the last good settings."""
+        from . import config as cfg, gate
+        with settings_lock:
+            have, seen = settings_box.get("value"), cfg.stamp()
+            if have and settings_box["stamp"] == seen:
+                return have
             try:
-                pipe_box["s"] = cfg.load()
+                s = cfg.load()
             except Exception:  # noqa: BLE001
-                pipe_box["s"] = None
-            s = pipe_box["s"]
-            pipe_box["gh"] = None
+                return have or (None, None)
+            gh = None
             if s and s.get("git.app_id") and s.get("git.app_private_key") and s.get("git.org"):
                 gh_box: dict = {}
-                pipe_box["gh"] = lambda: gh_box.setdefault("c", gate._github(s))
-        return pipe_box["s"], pipe_box["gh"]
+                gh = lambda: gh_box.setdefault("c", gate._github(s))  # noqa: E731
+            settings_box.update(value=(s, gh), stamp=seen)
+            return s, gh
 
     def _collect(row: dict, prev: dict | None) -> dict:
         s, gh = _pipeline_settings()
@@ -451,6 +467,74 @@ def build_app(registry_path: str | None = None, demo: bool = False, pipeline_col
         reg = registrymod.Registry(registry_path)
         return JSONResponse({"demo": False, **bmod.view([r for r in reg.all() if r["state"] != "retired"], reg.images(), _t.time())})
 
+    _runner_stats = shared.setdefault("runner_stats", {})
+
+    arc_lock = shared.setdefault("arc_lock", threading.Lock())
+
+    def arc_stats(settings, out):
+        from . import ghsource, runners
+        if not any(p["provider"] == "arc" for p in out["pools"]):
+            return
+        # The Runners page and both feed listeners share a single refresh.
+        with arc_lock:
+            now = time.time()
+            if now - _runner_stats.get("at", 0) > 60:
+                try:
+                    arc = ghsource.arc_report(settings, history=_runner_stats.setdefault("history", {}))
+                except Exception:  # optional source
+                    arc = {}
+                _runner_stats.update(at=now, arc=arc)
+            runners.add_arc(out, _runner_stats.get("arc") or {})
+
+    async def api_runners(request):
+        """The Runners page: pools, live VMs, job sources, shared builders and their recent log."""
+        import asyncio
+
+        from . import cli as climod, runners as rmod
+        if demo:
+            return JSONResponse({"demo": True, "pools": [], "vms": [], "sources": [], "builders": [], "log": []})
+        s = _pipeline_settings()[0]
+        out = rmod.view(s, registrymod.Registry(registry_path))
+        want = [v for v in out["vms"] if v.get("ext_id")]
+        if want:
+            now = time.time()
+            if now - _runner_stats.get("t", 0) > 30:            # one Prism round per 30 s, whoever is looking
+
+                def fetch() -> dict:
+                    client, got = climod.prism(s), {}
+                    for v in want:
+                        try:
+                            got[v["ext_id"]] = client.vm_stats(v["ext_id"])
+                        except Exception:  # noqa: BLE001 - one VM without stats must not blank the page
+                            got[v["ext_id"]] = {}
+                    return got
+                try:
+                    _runner_stats.update(t=now, stats=await asyncio.to_thread(fetch))
+                except Exception:  # noqa: BLE001
+                    _runner_stats.update(t=now, stats={})
+            rmod.add_live(out, _runner_stats.get("stats") or {})
+        await asyncio.to_thread(arc_stats, s, out)
+        if out["builders"]:
+            now = time.time()
+            if now - _runner_stats.get("bt", 0) > 60:          # the builders' own use, over SSH, once a minute
+                try:
+                    _runner_stats.update(bt=now, hosts=await asyncio.to_thread(rmod.builder_stats, s))
+                except Exception:  # noqa: BLE001
+                    _runner_stats.update(bt=now, hosts={})
+            for b in out["builders"]:
+                b["host"] = (_runner_stats.get("hosts") or {}).get(b["name"])
+        return JSONResponse({"demo": False, **out})
+
+    async def api_runner_log(request):
+        """The last lines of one builder job's log (kept by ShipOps)."""
+        from . import buildq
+        if demo:
+            return JSONResponse({"text": ""})
+        j = registrymod.Registry(registry_path).job_get(int(request.path_params["jid"]))
+        if not j:
+            return JSONResponse({"error": "no such job"}, status_code=404)
+        return JSONResponse({"state": j["state"], "text": buildq.read_log(j["id"], tail=200)})
+
     async def api_projects(request):
         projects, images, _ = rows()
         out = {"demo": demo, "summary": summary(projects, images), "projects": projects, "csrf": csrf}
@@ -514,34 +598,53 @@ def build_app(registry_path: str | None = None, demo: bool = False, pipeline_col
         import asyncio
         from . import tv
         q = request.query_params
-        event, name, said = q.get("type", ""), q.get("project", ""), q.get("said", "")[:200]
+        event, name = q.get("type", ""), q.get("project", "")
         projects, _, _ = rows()
         p = next((x for x in projects if x["name"] == name), None)
-        line = await asyncio.to_thread(caster().colour, event, p, projects, said) if event in tv.EVENT_TYPES else None
+        line = await asyncio.to_thread(caster().colour, event, p, projects, event) if p and event in tv.EVENT_TYPES else None
         return JSONResponse({"speaker": "Vera", "line": line})
 
-    def voice():
-        from . import config as cfg, tv
-        if "v" not in caster_box:
-            try:
-                caster_box["v"] = tv.Voice(None if demo else cfg.load())
-            except Exception:  # noqa: BLE001 - no settings: voices off
-                caster_box["v"] = tv.Voice(None)
-        return caster_box["v"]
+    # Both listeners share a speech quota and cache. Sync routes run in Starlette's
+    # worker pool, including settings, secret resolution and speech gateway calls.
+    voice_lock = shared.setdefault("voice_lock", threading.Lock())
+    speech = shared.setdefault("tv_voice", {}) if not demo else {}
 
-    async def api_tv_voice(request):
-        """A caster line spoken (WAV, Kokoro through the gateway), or 204 with X-Shipops-Voice: off|none when there is
-        no voice now (the browser then uses its own speech, the TV stays silent for that line)."""
-        import asyncio
+    def tv_settings():
+        from . import config as cfg
+        try:
+            return None if demo else cfg.load()
+        except Exception:  # An unconfigured dashboard can still use the stream URL from the environment.
+            return None
+
+    def voice(load_settings=tv_settings):
+        from . import tv
+        with voice_lock:
+            if "engine" not in speech:
+                speech.update(engine=tv.Voice(None), refresh=0)
+            engine = speech["engine"]
+            if demo or speech.get("loading") or time.monotonic() < speech["refresh"]:
+                return engine
+            speech["loading"] = True
+
+        # One worker refreshes both listeners. Other requests can keep
+        # using the previous voice while settings or credentials load.
+        try:
+            engine.refresh(load_settings())
+        finally:
+            with voice_lock:
+                speech.update(refresh=time.monotonic() + tv.VOICE_REFRESH_SECONDS, loading=False)
+        return engine
+
+    def api_tv_voice(request):
+        """A caster line or a silent response. Live listeners can retry after a configuration change."""
         from starlette.responses import Response
         q = request.query_params
-        v = voice()
-        if not v.enabled:
-            return Response(status_code=204, headers={"X-Shipops-Voice": "off"})
-        wav = await asyncio.to_thread(v.speak, q.get("who", "ROOK"), q.get("text", "")[:300])
+        wav = voice().speak(q.get("who", "ROOK"), q.get("text", "")[:300])
+        headers = {"Cache-Control": "private, no-store"}
         if not wav:
-            return Response(status_code=204, headers={"X-Shipops-Voice": "none"})
-        return Response(wav, media_type="audio/wav", headers={"Cache-Control": "private, max-age=3600"})
+            headers["X-Shipops-Voice"] = "off" if demo else "none"
+            return Response(status_code=204, headers=headers)
+        return Response(wav, media_type="audio/wav", headers=headers)
 
     async def screensaver_install(request):
         """The War Room screensaver installer, this dashboard's address filled in (behind the same sign-in)."""
@@ -577,16 +680,115 @@ def build_app(registry_path: str | None = None, demo: bool = False, pipeline_col
         icon = str(request.base_url).rstrip("/") + "/static/tv/logo.png"      # as the reader reached us (in-cluster)
         return Response(tv.guide_xml(projects, tz=tz, icon=icon), media_type="application/xml")
 
-    async def api_tv(request):
+    from . import tvfeed, tvjournal, tvsources
+    sources = shared.setdefault("tv_sources", tvsources.Sources())
+    journal = shared.setdefault("tv_journal", tvfeed.Journal())
+
+    feed_lock = shared.setdefault("tv_feed_lock", threading.Lock())
+    defence_cache = shared.setdefault("tv_defence", {})
+
+    def api_tv_feed(request):
+        # Starlette runs a synchronous endpoint in its worker pool. Keep SQLite
+        # on one thread and serialize the whole read through cursor publication
+        # so a slower snapshot can never overwrite a newer one on either listener.
+        with feed_lock:
+            reg = None if demo else registrymod.Registry(registry_path)
+            try:
+                return tv_response(request, reg)
+            except tvjournal.Behind:
+                # Do not give an older board a new cursor. The client keeps
+                # its last good frame and retries on the next poll.
+                return JSONResponse({}, status_code=503, headers={"Cache-Control": "no-store"})
+            finally:
+                if reg is not None:
+                    reg.db.close()
+
+    def tv_response(request, reg):
+        import os
+        from . import requests as reqmod, runners, tv
+        settings = None if demo else _pipeline_settings()[0]
+        runner_data = {}
+        if settings:
+            try:
+                runner_data = runners.view(settings, reg)
+                arc_stats(settings, runner_data)
+            except Exception:  # Unavailable pools must not retire units.
+                runner_data = None
+        now = time.time()
+        records = DEMO if demo else reg.all()
+        views, private, retired = [], {}, []
+        style = owner_style(settings, [r.get("owner") for r in records])
+        dispatches = {}
+        supply = {}
+        scans, blocks, unmatched = {}, {}, None
+        if reg:
+            from . import tvdefence
+            scans, blocks, unmatched = tvdefence.observations(records, now, cache=defence_cache,
+                                                               settings=settings, sources=sources)
+            path = os.environ.get("SHIPOPS_TV_SUPPLY_FILE", settings.get("tv.supply_file") if settings else None)
+            if path:
+                supply = tvfeed.supply_observations(path)
+            elif path is None:
+                supply = sources.supply(settings, records, now)
+            for rq in reg.requests(states=reqmod.OPEN, limit=500):
+                dispatches.setdefault(rq["project"], []).append(rq)
+        for row in records:
+            name = row["name"]
+            if not tv.slug(name):
+                continue
+            if row["state"] == "retired":
+                retired.append(name)
+                continue
+            v = with_pipeline(project_view(row), None if demo else pipelines.get(row))
+            v.update(owner_tone=style[v["owner"]]["tone"], requests=dispatches.get(name, []))
+            views.append(tvfeed.observe(row, v, settings, now, supply.get(name),
+                                        waf=blocks.get(name), scan=scans.get(name)))
+            if v.get("pipeline"):
+                private[name] = v["pipeline"]
+        tz = (os.environ.get("SHIPOPS_WEATHER", "").split(",") + ["", "", "UTC"])[2] or "UTC"
+        checks = [] if demo else doctor_cache.snapshot().get("checks") or []
+        # A cached provisioning check or a missing report cannot establish a storage outage.
+        # Read only the explicitly configured local monitor output, never the share itself.
+        checks = [check for check in checks if check.get("name") != "nas"]
+        nas_at = None
+        if not demo:
+            path = os.environ.get("SHIPOPS_TV_NAS_HEALTH_FILE", settings.get("tv.nas_health_file") if settings else None)
+            named = path is not None                    # an empty path turns storage readings off
+            reading = tvfeed.nas_observation(path, time.time()) if path else None if named else sources.nas(settings, time.time())
+            if reading:
+                nas_at, nas = reading
+                if nas is not None:
+                    checks.append({"name": "nas", "ok": nas})
+        gpu = None
+        if not demo:
+            path = os.environ.get("SHIPOPS_TV_GPU_FILE", settings.get("tv.gpu_file") if settings else None)
+            gpu = tvfeed.gpu_observation(path, now) if path else sources.gpu(settings, now) if path is None else None
+        env = tv.environment(checks, tz, unmatched=unmatched, now=now, gpu=gpu,
+                             events=None if demo else sources.security(settings))
+        infra = None if runner_data is None else tv.infrastructure(
+            reg.images() if reg else [], runner_data, reg.runner_queue() if reg else [],
+            reg.runner_cancelled() if reg else [])
+        pool_platforms = {p["name"]: p["platform"] for p in (runner_data or {}).get("pools", [])
+                          if p.get("name") and p.get("platform") in ("macos", "windows", "linux")}
+        feed = tvjournal.publish(journal, now, request.query_params.get("since"),
+                                 views, private, reg, env, infra, retired, pool_platforms, nas_at=nas_at,
+                                 quota_thresholds=tvfeed.thresholds(settings))
+        return JSONResponse({**feed, "demo": demo}, headers={"Cache-Control": "no-store"})
+
+    def api_tv(request):
         """Is ShipOps TV configured? Drives the War Room's TV button. Read-only, no secrets."""
         import os
-        from . import config as cfg
-        try:
-            raw = {} if demo else cfg.load().raw
-        except Exception:  # noqa: BLE001 - no settings: env only
-            raw = {}
-        player = {"enabled": False, "stream_url": None, "guide_url": None} if saver_mode else tv_player(raw, dict(os.environ))
-        return JSONResponse({**player, "voice": voice().status()})
+        # The player follows each settings edit immediately. Reuse this
+        # request's read if it also wins the shared speech refresh.
+        settings = tv_settings()
+        engine = voice(lambda: settings)
+        if saver_mode:
+            player = {"enabled": False, "stream_url": None, "guide_url": None}
+        else:
+            raw = {"tv": {"enabled": settings.get("tv.enabled"),
+                          "stream_url": settings.get("tv.stream_url")}} if settings else None
+            player = tv_player(raw, os.environ)
+        return JSONResponse({**player, "voice": engine.status()}, headers={"Cache-Control": "no-store"})
 
     async def health(request):
         return JSONResponse({"ok": True})
@@ -597,7 +799,7 @@ def build_app(registry_path: str | None = None, demo: bool = False, pipeline_col
         from . import requests as reqmod
         if demo or not registry_path:
             return PlainTextResponse(reqmod.metrics_text([], time.time()))
-        rows = registrymod.Registry(registry_path).requests(states=("open", "taken"), limit=1000)
+        rows = registrymod.Registry(registry_path).requests(states=("open", "taken", "waiting-owner"), limit=1000)
         return PlainTextResponse(reqmod.metrics_text(rows, time.time()), media_type="text/plain; version=0.0.4")
 
     from . import settings_view
@@ -608,7 +810,7 @@ def build_app(registry_path: str | None = None, demo: bool = False, pipeline_col
         return doctor.run_all(settings, registrymod.Registry(registry_path or settings.get("state.registry_path")),
                               cli.prism, live=True)
 
-    doctor_cache = settings_view.DoctorCache(_doctor_runner)
+    doctor_cache = shared.setdefault("doctor_cache", settings_view.DoctorCache(_doctor_runner))
 
     gh_box: dict = {}
     import secrets as _secrets
@@ -677,7 +879,6 @@ def build_app(registry_path: str | None = None, demo: bool = False, pipeline_col
         s = cfg.load()
         who = request.headers.get(s.get("dashboard.user_header") or "x-forwarded-user") or "dashboard"
         registrymod.Registry(registry_path).audit(f"settings:{who}", f"settings-{name}", None, keys=sorted(frag["_replace"]))
-        pipe_box.clear()
         return JSONResponse({"ok": True, "section": settings_edit.section_view(name, s.raw)})
 
     def _post_ok(request) -> bool:
@@ -775,12 +976,12 @@ def build_app(registry_path: str | None = None, demo: bool = False, pipeline_col
                 reg.update(name, extra={"last_activity": time.time()})
             h = sessionmod.login_health(name)
             if h.state in ("ok", "renew_soon"):
-                reg.update(name, extra={"login": h.state, "login_expires": h.expires_at})
+                reg.update(name, extra=h.observation())
                 return ""
             sessionmod.ensure_repo(name, name, p.get("repo"))
             url = sessionmod.start_login(name, name)
             fields = shortlink.remember(url)
-            reg.update(name, extra={**fields, "login": h.state})
+            reg.update(name, extra={**fields, **h.observation()})
             return f"/l/{fields['login_code']}"
         try:
             link = await asyncio.to_thread(work)
@@ -804,7 +1005,7 @@ def build_app(registry_path: str | None = None, demo: bool = False, pipeline_col
         except Exception as exc:  # noqa: BLE001
             return JSONResponse({"error": str(exc)[:300]}, status_code=400)
         ok = h.state in ("ok", "renew_soon")
-        reg.update(name, extra={"login": h.state, "login_expires": h.expires_at, **(shortlink.FORGET if ok else {})})
+        reg.update(name, extra={**h.observation(), **(shortlink.FORGET if ok else {})})
         reg.audit("dashboard", "login-finish", name, state=h.state)
         return JSONResponse({"ok": ok, "state": h.state, "detail": h.detail}, status_code=200 if ok else 400)
 
@@ -858,12 +1059,11 @@ def build_app(registry_path: str | None = None, demo: bool = False, pipeline_col
         def work() -> list[str]:
             owner, repo = p["repo"].split("/", 1)
             gh = gatemod._github(s)
-            wanted = needsmod.resolve(needsmod.from_repo(gh.for_owner(owner), repo, "main"), s)
+            wanted = needsmod.resolve(needsmod.from_repo(gh.for_owner(owner), repo, "main"), s, p["name"])
             client = climod.prism(s) if p.get("vm_ext_id") else None
             steps = applymod.plan_steps(s, reg, p, wanted, client=client, gh_factory=lambda: gatemod._github(s))
             lines: list[str] = []
-            applymod.run(steps, yes=True, allow_downtime=True, out=lines.append)
-            reg.update(name, extra={"needs_retry": True})        # the next tick re-plans and clears what is done
+            applymod.run(steps, yes=True, allow_downtime=True, out=lines.append, reg=reg, project=name)
             return lines
         who = request.headers.get(s.get("dashboard.user_header") or "x-forwarded-user") or "dashboard"
         reg.audit(f"settings:{who}", "needs-approve", name)
@@ -1032,18 +1232,19 @@ def build_app(registry_path: str | None = None, demo: bool = False, pipeline_col
     if saver_mode:
         return Starlette(middleware=[Middleware(SourceAllowlist), Middleware(SaverGate), Middleware(FreshCode)], routes=[
             Route("/", index), Route("/war", index), Route("/api/projects", api_projects),
-            Route("/api/weather", api_weather), Route("/api/tv", api_tv), Route("/api/tv/colour", api_tv_colour),
+            Route("/api/weather", api_weather), Route("/api/tv/feed", api_tv_feed), Route("/api/tv", api_tv), Route("/api/tv/colour", api_tv_colour),
             Route("/api/tv/voice", api_tv_voice), Route("/healthz", health),
             Mount("/static", StaticFiles(directory=str(STATIC)), name="static"),
         ])
 
     return Starlette(middleware=[Middleware(SourceAllowlist), Middleware(FreshCode)], routes=[
         Route("/", index), Route("/war", index), Route("/api/projects", api_projects), Route("/api/builds", api_builds),
+        Route("/api/runners", api_runners), Route("/api/runners/log/{jid:int}", api_runner_log),
         Route("/api/projects/{name}", api_project), Route("/api/pipeline/{name}", api_pipeline),
         Route("/api/overview/{name}", api_overview), Route("/api/projects/{name}/ssh-config", api_ssh_config),
         Route("/api/requests/{rid:int}", api_request_state, methods=["POST"]),
         Route("/api/events", api_events), Route("/api/weather", api_weather),
-        Route("/api/tv", api_tv), Route("/api/tv/colour", api_tv_colour), Route("/api/tv/voice", api_tv_voice), Route("/tv/guide.xml", tv_guide), Route("/screensaver/install.sh", screensaver_install),
+        Route("/api/tv/feed", api_tv_feed), Route("/api/tv", api_tv), Route("/api/tv/colour", api_tv_colour), Route("/api/tv/voice", api_tv_voice), Route("/tv/guide.xml", tv_guide), Route("/screensaver/install.sh", screensaver_install),
         Route("/setup/github-app", setup_github_app), Route("/setup/github-app/done", setup_github_app_done),
         Route("/setup/github-app/installed", setup_github_app_installed),
         Route("/healthz", health), Route("/metrics", metrics), Route("/l/{code}", login_redirect), Route("/api/settings", api_settings),

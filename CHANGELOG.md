@@ -1,5 +1,529 @@
 # Changelog
 
+## 0.3.94
+
+- GPU jobs: a project declares `gpu_jobs:` in project.yaml and runs them with `shipops gpu-job`, all in one queue on the lab GPU. Kinds: blender, capture (a web page to video, frame by frame), encode, generate and container. Kinds can follow each other in one run. Off until `gpu_jobs.media_image` is set. (#285)
+- `shipops render` uses the same engine. New: `log` and `cancel`, and a preview starts without a client waiting for it. (#285)
+- `needs.models` takes `revision` and `licence`. (#285)
+
+## 0.3.93
+
+- War Room: security events from Wazuh and VictoriaLogs appear at a new outer fence. Blocked traffic, refused logins and serious alerts each have their own fight, and Operations shows the counts. ShipOps only reads five-minute totals. Off until `tv.wazuh` or `tv.log_counts` is set (#283).
+- War Room: the close-up camera no longer stands where a machine is about to come out of the ground (#283).
+
+## 0.3.92
+
+- Project VMs are powered off after 3 idle days (was 14; `autoscale.cold_days`). Idle is judged by real work: commits, a busy or attached session, tokens used. VMs that serve something (a route, tile, service or running container) stay on (#281).
+- VMs without a recorded activity never counted as idle; they do now (#281).
+- `shipops stop --idle` powers off the idle VMs right away, and the server menu offers to start a VM that is off (#281).
+- Alarms: a pool that cannot start VMs raises one alert with the reason; a job that only waits its turn stays quiet for up to an hour (#280).
+- A ready Windows VM that no job wants any more is deleted after half an hour instead of 24 hours (#280).
+- Logins of projects without work for a day no longer raise attention (#280).
+
+## 0.3.91
+
+- Dashboard: a setting saved with `shipops settings set` applies at once. Before, the dashboard only noticed it after a restart (#277).
+
+## 0.3.90
+
+- War Room: a field camera cuts to ground-level shots of what is really happening, such as guards firing, a convoy, a recovery crew or a finished build. `closeups=0` turns it off (#275).
+- War Room: on quiet evenings people off duty sit at a fire, and an alarm sends them inside. Fallen machines stay as wrecks until a crane truck takes them away (#275).
+- War Room: finished Mac, Windows and Linux builds come out on a conveyor and are stacked; failed ones go in the scrap skip (#275).
+- War Room: scout drones fly by the measured free share of the graphics card. Without that reading they stay on their pad (#275).
+- War Room: the wide TV views draw about a quarter fewer triangles (#275).
+- TV: with tab capture each drawing is shown once, so motion is even. `shipops tv check` fails when the picture stands still for a second (#274).
+- TV: optional readers for storage health, blocked requests, open CVEs, local model servers and graphics card load. All are off until set (#272).
+- Gate: secret scans keep an upload on disk and run one at a time, so several large ones no longer exhaust its memory (#273).
+- Releases leave Jobs in the GitOps repo alone (#271).
+
+## 0.3.89
+
+- TV: a second way to film the War Room, by tab capture, which keeps up with a detailed 1080p picture. `SHIPOPS_TV_CAPTURE=auto` turns it on, with today's screencast as the fallback. It is off until it is measured on the GPU (#269).
+- TV: `shipops tv check` films the way the channel does and counts different pictures in the finished video. The stream no longer stalls for four seconds at its start (#269).
+
+## 0.3.88
+
+- War Room: concrete, steel, roads and ground look weathered under an open sky, and rain leaves them wet. `?look=plain` brings the old picture back, and a slow device steps down by itself (#266).
+- War Room: the river runs in long, slow swells and no longer sparkles. Trucks keep one size parked, on the road and in a queue (#266).
+- War Room: in a cluster or storage outage a sign names what is down, three machines shoot out the compound's floodlights, and an engineer repairs them on recovery (#266).
+- War Room: a newly lost Claude login sends one scout, and the guards fire on it at the gate. A LOGIN NEEDED sign stays until the project is logged in (#266).
+- War Room: one voice speaks at a time and always finishes its line. On a quiet board the enemy AI mutters to itself (#266).
+- Launcher: a clean macOS pool takes at most one of a Mac's two slots, so other Mac jobs keep starting while its VM encrypts (#267, request #216).
+
+## 0.3.87
+
+- Launcher: a clean macOS VM may take up to three hours to finish encrypting before it takes a job, and the launcher log shows how far it is. 0.3.86 gave up after 45 minutes and never went live (#263, requests #210 and #211).
+- Launcher: a job whose clean macOS VM is still encrypting no longer raises a "Pool job stuck" request (#263).
+
+## 0.3.86
+
+- Launcher: a clean macOS VM takes a job only once FileVault has finished encrypting its disk. `fdesetup isactive` already succeeds while it still encrypts (#261, requests #210 and #211).
+- War Room: when a project is published, its truck brings a container to the harbour and a ship carries it off the map (#259).
+- War Room: the TV page can draw the full desktop picture with `quality=full` on the kiosk URL, and drops effects when that is too slow. The live channel does not use it yet. Bright glints on the river no longer turn into pale squares (#260).
+
+## 0.3.85
+
+- Launcher: jobs from the lab's own repos start on a clean macOS pool like a work repo's: a standard user in the desktop session, FileVault on (#257, request #205).
+- Launcher: a clean macOS VM stays awake and unlocked for the whole job. The `clean-mac` workflow proves the pool's promises from inside a real job (#257).
+
+## 0.3.84
+
+- War Room: a storage or cluster outage, two systems down at once, low AI tokens and a blocked secret each bring their own attack. An officer carries urgent items to the map table, and failed checks and deploys leave holes that an engineer repairs (#254).
+- War Room: the front line moves with the week's check results, pull requests with merge conflicts show as skirmishes, and token use flies as a drone swarm. The TV channel has a recap and a league table (#254).
+- War Room: waiting build jobs line up as trucks behind their barracks lane or beside the workshops, with the true count on a sign (#254). A drone burns the truck of a cancelled job (#255).
+- Launcher: a waiting job that is cancelled leaves the queue and no longer starts a builder. `shipops build-cancel <n>` takes a waiting build off a shared builder (#255).
+- Launcher: clean macOS VMs log their job user in on the desktop, and the runner works in that session (#253, request #205).
+
+## 0.3.83
+
+- Launcher: the clean macOS pool's start command returns while the runner works, so its VM is no longer deleted two minutes into a job (#251, requests #195 and #203).
+- Launcher: pools that share one Mac take turns at its VM slots (#250, request #195).
+
+## 0.3.82
+
+- Launcher: the clean macOS pool starts its runner without `nohup`, which macOS refuses for a user without a login session (#248, request #195).
+
+## 0.3.81
+
+- War Room: soldiers guard each base (#245). A passing live check and passing CI each earn a pair; a failed reading costs it. Recruits come up a lift beside the barracks and ride to their base. Merges bring an equipment truck, deployments an armoured carrier.
+- War Room: machines march out of the Foundry, raid the token lift when a base runs short, and speak only from a position at a base (#244). They have their own voice (#242).
+- War Room: every building is drawn at one size, and forward bases open as projects are added (#243).
+- Launcher: a clean macOS pool waits for its runner to come up and logs why when it does not (#246, request #195).
+
+## 0.3.80
+
+- War Room: the machines have their own ground west of the power station (#240). The Foundry, Heap, Cortex and Stripper follow threats, failed checks and measured token use. The old front line (wrecks, craters, trenches, a ruined city) is scenery; it smokes and guns light the horizon only while a base is under threat. Both have map buttons.
+- War Room: a failed check brings two saboteurs to the damaged defence, a lost login brings a lone scout that does not fire, and overload brings the assault as before (#239).
+- War Room (by Astra, #238): every queued Bison says what blocks it, supply holds and alerts expire with their reading, crew view and camera fixes, project labels are escaped, delayed TV replies are rechecked before airtime.
+
+## 0.3.79
+
+- War Room (by Astra, #235): review fixes from 0.3.78 (indexed CI observations, speech key outside the shared lock, clock rollback, validated restored times, idle quota holds expire per window); supply monitor, Bison recalls, landing pads and Courier landings, carrier grades, refinery readings, human speech first on TV; crew and road clearance, parking and unloading order, shipment evidence, stuck rollouts shown; five Blender building designs, construction frame, image packaging machine and salvage lift. A project's `building:` in project.yaml on the default branch is honoured. Optional sanitised perimeter and maintenance readings from local report files (silent without them).
+
+## 0.3.78
+
+- War Room (by Astra): the rest of the War Room work since #219 (#232, #233). Patrols, night watch, breakwater, interlock, causeway, airwaves, dispatch, supply and Bison logistics; measured token-shortage and recovery behaviour with quota windows; crews, radio and their freshness; job observations and runner evidence from GitHub (platform and unit only on the TV); live machine voice from reviewed lines; usage meter and supply settings; return routing, road reservations, bridge queues, Bison suspension on ramps and lamp clearance. The feed stays sanitised (allowlisted fields only).
+
+## 0.3.77
+
+- Gate: PRs in a project's own repo are merged with "rebase", so each commit on main keeps its author (the VM's git identity: the owner) instead of the ShipOps App that opened the PR (request #183). When GitHub refuses a rebase (not allowed in the repo, merge commits in the branch, conflicts) the gate squashes as before; the audit records the method. Lab and GitOps repos keep squash. A PR now lands as all its commits.
+- Publish: with `publish.author` set, a public-copy update is rebased too, so its commit is the owner's (squash with Co-authored-by as fallback).
+
+## 0.3.76
+
+- Publish: `publish.author` also takes `Name email` and adds the angle brackets (a chat client can drop `<...>` from the owner's `run settings set` line).
+
+## 0.3.75
+
+- Publish: setting `publish.author` (`Name <email>`, per project `publish.projects.<p>.author`) makes the owner the author of the public copy's commits; the committer stays ShipOps, and the squash merge of an update (authored by the App) carries a `Co-authored-by` trailer. Unset: as before (request #182).
+- Publish: git submodule links (mode 160000) are kept in the public copy, on the first publish and on updates; excluded paths stay out (request #181).
+
+## 0.3.74
+
+- Launcher: clean macOS pools (acme #146). A tart pool with `filevault: true` and `job_user: job` turns FileVault on in each fresh clone before its job (headless, no reboot), makes `job_user` a standard non-admin user, and runs the GitHub runner as that user from its own copy of the runner. The clone is still deleted after the job. The admin password FileVault needs is kept in ShipOps' secret store (`TART_<POOL>_ADMIN_PASSWORD`) instead of thrown away: `shipops launcher template <pool> --image <image> --yes` makes it, sets it in the template and stores it. It, and the runner's single-use config, reach the VM only on stdin. Runner checks read the job user's runner folder with sudo.
+- Launcher: tart pools on the same Mac share its two VM slots and its slot MACs (they were counted per pool), and a pool's sweep only deletes its own VMs (`launcher-macos-` was a prefix of `launcher-macos-clean-`).
+## 0.3.73
+
+- War Room (by Astra): the map is driven by the sanitised TV feed and measured token pressure (#210); work projects show their numbers on the TV; feed work runs off the web server's loop.
+- War Room: the H-28 Bison carrier with a lightweight TV model (#212), loading at GPU exchanges from measured quota (#218); trucks that stop (power off, cold, a long quota pause) free their exchange bay (#219).
+- Render: when Kubernetes refuses a render step, `shipops render` now says why (the API server's own reason, one line, with URLs and tokens removed) instead of only "kubectl create failed in render", and the failure is recorded in the audit (`render-failed`).
+- Gate: a VM's gate session now restores the in-cluster API address (sshd drops `KUBERNETES_SERVICE_*`), as the steward entry point already did. Without it every `shipops render` step's kubectl dialled localhost and failed ("kubectl create failed in render"). Found by Astra.
+
+## 0.3.72
+
+- Render: `shipops render` for every project (#211). A project agent submits a Blender job for its own repo at a full commit SHA (the default branch, unless Settings allows that project unmerged commits); the generate step makes the GLB, an optional GPU preview renders stills or a turntable on the lab render worker, and `shipops render status` / `fetch` follow and collect a run. Only the project that submitted a run can see or fetch it; run ids carry the project name. The lab has one GPU slot, so runs show "queued" while another renders. Settings: `render.image` (the digest-pinned worker), `render.label_prefix`, `render.unmerged_projects`. Every VM's context gets a Rendering guide.
+- Launcher: `fv-trial --from-image` clones the host's cached public macOS base image (admin/admin) instead of the pool template. The first trial showed the template's admin password is random and unknown, and macOS won't reset a secure-token user's password without the old one, so FileVault couldn't be authorised from the template.
+
+## 0.3.71
+
+- Launcher: `shipops launcher fv-trial <tart pool> --yes` (owner's word) answers whether a Mac pool VM can run with FileVault on. It makes one throwaway clone of the template on a host with a free slot (NAT, never a runner, ignored by the sweep), sets a random admin password that is never printed, runs `fdesetup enable` and `status`, adds a standard user, checks the VM still answers without a reboot, and always deletes the clone. The recovery key is filtered out. This is the feasibility test for the clean macOS pool (requests #146 and #147).
+
+## 0.3.70
+
+- VMs: Nutanix Guest Tools in the golden image, from the cluster's own NGT ISO (Prism inserts it into an empty CD-ROM on the builder; nothing is downloaded). The builder's NGT identity is removed before the snapshot; the smoke VM and every new project VM get their own config ISO from Prism before first boot, so a clean guest shutdown works without the power-button fallback. Every NGT step is optional: a cluster that refuses the CD-ROM or the ISO gets the image and VMs as before, and the image records the result (`ngt`). Setting `image.guest_tools` (default on).
+
+## 0.3.69
+
+- Launcher: a VM whose runner is busy with another job is kept until that job ends, even when the job it was made for finished on another runner (GitHub hands a JIT runner any matching job). Seen: a satmux signing trial killed mid-archive when its VM was destroyed (#206).
+
+## 0.3.68
+
+- Launcher (Windows pool): a VM whose delete failed no longer keeps its slot forever (the sweep finishes the delete), and a clone whose tick ended before Prism returned its id frees its slot after the 20-minute boot limit. Seen: all 4 ci-windows slots held for a day by three `destroying` records and one `cloning` record.
+
+## 0.3.67
+
+- VMs: `stop`, the nightly shrink and power-off fall back to the ACPI power button when the guest-tools shutdown fails (VMM-10000 on VMs without Nutanix Guest Tools), instead of failing. A hot resize that works from `change` clears the old `resize_pending` flag.
+
+## 0.3.66
+
+- VMs: a hot-add AHV refused is tried again after an hour instead of only at the next start from off.
+- VMs: a hot resize sends CPU and memory as two updates, CPU first, since AHV may refuse one that changes both at once.
+
+## 0.3.65
+
+- VMs: when AHV refuses a hot-add resize (seen: VMM-30102 raising formly from 4/8 to 16/32 while on), the tick no longer crashes at that VM and stops scaling the projects after it. It records `resize_pending`, logs `resize-refused` and stops retrying. `change` goes on at the current size. `shipops start` from off sizes the VM first (a resize while off always takes), so stop and then start applies a refused or pinned size.
+
+## 0.3.64
+
+- VMs: a project can have its own base size (Settings `vm.base_sizes: {<project>: l}`). The VM is brought up to that size on the next tick while it is on, busy or not (hot-add), and isn't shrunk at night. With `{size, disk_gib}` the disk also grows online. This is for compiler-heavy builds that can't wait for load-based growth, which needs 2 ticks in a row at load ≥ 0.85 per vCPU or memory ≥ 85% per size step.
+
+## 0.3.63
+
+- Agents: sessions run in auto mode by default, so no permission prompts stall unattended work. Claude Code starts with `--permission-mode bypassPermissions`, its one-time confirmation is pre-accepted (also synced to existing VMs), and OpenCode allows edits, commands and fetches without asking. Settings `agent.auto_mode` (default true) turns it off for all projects, and a project record's `auto_mode: false` for one. Deny rules and gate refusals still apply.
+
+## 0.3.62
+
+- Runners: Linux runner scale sets (`provider: arc` pools, reported only) show on the Runners page and in `shipops launcher status`. Each shows runners busy and idle, against its `max`, and jobs queued for its labels, read from GitHub's org runners list (pool keys: scale_set, labels, max, org).
+- Launcher: lab jobs and work repos' jobs share a pool oldest-first. A warm VM is held back only for work-repo jobs queued before the lab job, so a busy work repo no longer starves lab jobs and the canary.
+
+## 0.3.61
+
+- Launcher: a lab runner that took a different job than the one it was started for (GitHub hands a JIT runner any matching job) frees its VM once GitHub drops the runner, instead of holding it for 6 h while its own job stays queued.
+
+## 0.3.60 (18 Dec 2026)
+
+### Fixed
+- Merges: a squash merge GitHub answers with a server error is tried once more with ShipOps' own short commit message.
+
+## 0.3.59 (17 Dec 2026)
+
+### Fixed
+- Work-repo pool runners that get no job within 30 minutes (GitHub gave it to another runner) are cleaned up instead of holding a slot.
+
+## 0.3.58 (17 Dec 2026)
+
+### Fixed
+- Work-repo pool jobs: a pool's own ci-* label (e.g. ci-windows-clean) reaches that pool.
+
+## 0.3.57 (17 Dec 2026)
+
+### Added
+- `shipops release-asset <vX.Y.Z> <file>`: a file built on the project VM (e.g. a signed APK) goes onto the public copy's GitHub release, for names project.yaml `publish.assets` allows.
+
+## 0.3.56 (17 Dec 2026)
+
+### Fixed
+- Windows pool runners run as the job account (an administrator with its own profile, a one-time password made on the VM), not SYSTEM, which can't create AppContainer profiles or keep 32-bit tools out of system32.
+
+## 0.3.55 (17 Dec 2026)
+
+### Fixed
+- Windows pool runners live in a real C:\\r folder, not a junction (the job tree had two names and broke vite builds).
+- 0.3.54 was never tagged; its change (no clones while the template VM is on) ships here.
+
+## 0.3.54 (17 Dec 2026)
+
+### Fixed
+- Windows pool: no clones are made while the template VM is powered on (so the template can be refreshed safely).
+
+## 0.3.53 (17 Dec 2026)
+
+### Fixed
+- Windows pool: a clone's boot is no longer waited for inside one controller tick (ticks hit their 10-minute limit, lost their output, skipped pool health and left VMs 'preparing'); each tick checks once, slow clones go after 20 min, stuck 'preparing' VMs are adopted or removed.
+- Windows pool runners work in C:\\r\\_work with a profile under C:\\rp, so long build paths (NSIS's 260-character limit) fit.
+- Pool health runs before the launcher; tick output is line-buffered; `launcher logs` reads non-UTF-8 Windows output.
+
+## 0.3.52 (17 Dec 2026)
+
+### Fixed
+- Windows pool runners always start as SYSTEM (the job account's fresh sign-in made its tasks report success without running), retry the task start, and have Git's bash on PATH.
+- A Windows clone counts as warm only once a SYSTEM test task really runs.
+
+### Added
+- Pool health (poolwatch): owner items for pool jobs stuck too long, low Mac disk, VMs past the job limit and a failed canary; a daily tart cache prune. The canary is set with `launcher.canary`.
+
+## 0.3.51 (17 Dec 2026)
+
+### Fixed
+- Windows pool runners: wait for the job account's desktop (else run as SYSTEM) and count a start only when the runner really took its config.
+- Pool runners: a dead runner's VM is cleaned up after a minute (the grace is kept on the VM record, not in one tick's memory).
+- Pool jobs: runs are read without GitHub's status filter, which could leave out a queued run.
+- Failed runner checks and unreadable job lists go to the launcher log.
+
+## 0.3.50 (17 Dec 2026)
+
+### Fixed
+- Pool runners: the alive check no longer matches its own command line (a dead runner's VM was kept).
+- Lab-repo pool jobs in runs that are already in progress get VMs.
+
+### Added
+- `shipops launcher logs <vm>`: a live pool VM's runner log, processes and task.
+
+## 0.3.49 (17 Dec 2026)
+
+### Fixed
+- Work-repo pool jobs: a retried job gets a fresh runner name, and runs with a finished job are still polled.
+- Pool runners: a runner restarting to update itself no longer ends the job; the runner's last log lines go to the launcher log.
+
+## 0.3.48 (17 Dec 2026)
+
+### Fixed
+- Windows pool runners: the single-use runner config is read in full (cmd's `set /p` cut it at 1023 characters, so the runner quit before taking its job).
+
+## 0.3.47 (17 Dec 2026)
+
+### Fixed
+- Launcher (Windows pool): the clone is never mistaken for its template (a clone task lists its source first). ShipOps never powers on or deletes a VM that isn't a launcher clone.
+- Pools: VMs that queued work-repo jobs wait for stay theirs, so a busy repo can't take every slot.
+
+## 0.3.46 (17 Dec 2026)
+
+### Fixed
+- Work VMs run the runner poller from a systemd timer every 30 s (cron was missing on some images, so queued jobs never reached the pools).
+- A failed Prism task (e.g. a Windows pool clone) shows its code and message.
+
+## 0.3.45 (16 Dec 2026)
+
+### Added
+- Pool runners for work-org repos: the project VM is the job source. Its gh login mints a single-use runner per queued `ci-*` job; ShipOps runs it on a throwaway pool VM. No work credential reaches ShipOps.
+
+## 0.3.44 (16 Dec 2026)
+
+### Added
+- Dashboard Runners page: launcher pools (VMs in use, vCPU / RAM given, live CPU / memory from Prism), live VMs, job sources, shared builders (live CPU / memory / disk over SSH, running and recent jobs with their logs) and the launcher log.
+- Home: "Needs you" folds open or closed (remembered per browser).
+
+## 0.3.43 (16 Dec 2026)
+
+### Added
+- `shipops owner "<ask>" --kind word|login|decision|third-party --action "<exact>"`: owner items on one list (deduped, with action and what they block). The guide says to resolve before escalating and to file instead of listing in chat.
+- Work-org merges on the VM: owners in `git.vm_merge_owners` keep `gh pr merge`, behind a hook that wants the owner's own "merge N" and a pinned commit.
+
+## 0.3.42 (16 Dec 2026)
+
+### Added
+- `shipops repo <project> <OWNER/REPO>`: point a project at another repo (e.g. a work org), on the owner's word.
+
+### Fixed
+- Launcher: a queued job a source serves starts a VM in its pool (within slots), so `warm: 0` pools run jobs. A github source may leave out `app` to use ShipOps' own GitHub App.
+
+## 0.3.41 (16 Dec 2026)
+
+### Changed
+- In the steward session the owner's own `merge N` also covers a PR another bot opened in a lab repo (any branch). CI, the shown commit and the other checks still apply; never a project repo, never the release word.
+
+### Fixed
+- The publish scan applies the repo's `.gitleaks.toml` allowlists to findings from the platform gitleaks rules too.
+
+## 0.3.40 (16 Dec 2026)
+
+### Added
+- `shipops run <builder> [--ref <ref>] -- <cmd>`: one command in a fresh checkout on a builder the project names in `builds:`, queued like a build; output via `shipops build-log <n>`.
+
+### Fixed
+- `shipops requests` no longer hangs: the gate read stdin for every command starting with "request".
+
+## 0.3.39 (16 Dec 2026)
+
+### Fixed
+- Messages to a project reach its running agent: Claude shows its version as the process title, which ShipOps did not recognise, so every `ops change` started a new session.
+- A new request is merged only into an unfinished one asking the same thing (overlap counted against the larger ask), with the new ask first in the note. Feedback is no longer lost in an old or closed request.
+
+## 0.3.38 (16 Dec 2026)
+
+### Added
+- No secret reaches GitHub.
+  - Every project VM gets a pre-push hook: gitleaks scans exactly the commits being pushed, using the repo's `.gitleaks.toml`, and a finding blocks the push. The repo's own hooks still run.
+  - The merge gate scans the lines a PR adds for secrets on every project, public or private, and refuses with file, line and rule.
+
+### Fixed
+- `shipops scan` sends only files under 2 MB and the gate accepts up to 160 MB, so big repos (acme) no longer crash it. A cut-off upload gives a clear error.
+- Windows builds run the script as its own process and end whatever it leaves running, so leftover processes no longer hold a finished build open until the time limit.
+- Results are read from ShipOps' kept log, so timed-out builds keep them. A failure's message shows the lines leading up to the error.
+- The request filter refuses on needs only for lab-change, storage, network and access requests, and only on the ask itself. Feedback that mentions "disk" is no longer refused.
+
+## 0.3.37 (16 Dec 2026)
+
+### Added
+- App builds, phase 1 (docs/plans/app-builds.md):
+  - `apps:` in project.yaml lists the apps a project ships.
+  - `shipops apps keystore <project> [--yes]` makes each personal Android app's signing key once (RSA 4096, PKCS12, in the project's Vault path; never replaces an existing key) and files one owner task: register the package with the key's SHA-256 fingerprint in the verified Android developer account. Work apps are never touched.
+  - The image now includes `openssl`.
+
+### Changed
+- tart pools start each VM as a LaunchAgent in the host user's GUI session (`~/tartpool/<vm>.plist`, `launchctl bootstrap gui/<uid>`), because Virtualization.framework needs a logged-in session. When the user has no session, ShipOps says "log it in once on the Mac" instead of a VM that never gets an address. Stopping a VM also removes its agent.
+- A failed template boot prints the VM's tart log, the agent's state and `tart list`.
+
+## 0.3.36 (15 Dec 2026)
+
+### Fixed
+- An owner's `run <command>` counts at up to 2000 characters (was 300), so a settings value with several launcher pools can be approved in one message. `merge`, `release` and `publish` keep the 80-character limit.
+
+## 0.3.35 (15 Dec 2026)
+
+### Added
+- `shipops launcher template <pool> --image <public image> [--yes]` builds a tart pool's template on its host(s). It clones the image, boots it once, adds ShipOps' launcher key to the guest's admin account, replaces the image's default password with a random one, turns password SSH off and stops the VM. A failure deletes the half-made VM. It is a dry run without `--yes`, which needs the owner's `run`.
+- tart pools: fixed MAC slots per host (`macs: [..]`). Each clone gets a free slot's MAC before its first boot, so a DHCP reservation gives every slot a fixed address that firewall and Guacamole rules can name.
+
+### Fixed
+- Agent sessions start in the project's recorded workdir. Adopted VMs keep their own working copy (e.g. `~/projects/<name>`) and get no second clone in `~/shipops/<name>`.
+- ShipOps' own CI runs lint and tests without `make`, which the lab runner image doesn't have.
+
+## 0.3.34 (15 Dec 2026)
+
+### Fixed
+- The agent settings put TMPDIR under the VM's own home (`~/.cache/tmp`, made absolute on the VM), not `/home/dev`. Adopted VMs run as another user, so the refresh failed there with "Permission denied: '/home/dev'".
+
+## 0.3.33 (15 Dec 2026)
+
+### Fixed
+- sync-context adds ShipOps' git credential helper alongside a VM's own helpers and never replaces them. On adopted VMs (acme, sdk-forge), overwriting failed with "cannot overwrite multiple values", so the whole refresh stopped there.
+
+## 0.3.32 (15 Dec 2026)
+
+### Added
+- Launcher, phase 1 part 3: the `github` source. Each tick, ShipOps reads the queued workflow jobs whose `runs-on` labels the source serves; public repos are skipped unless `public_repos: true`. Each such job gets a warm VM, within `max_parallel`.
+  - The job's single-use JIT runner config goes into a 0600 file in the VM, and the runner is started there through the Mac host.
+  - When the job completes (or after 6 h), the VM is destroyed and any leftover runner registration with its name is removed. A VM that got a config is never reused.
+  - The source's GitHub App needs Self-hosted runners read & write (org) plus Actions read and Metadata read (repos).
+- Launcher, phase 1 part 1 (docs/plans/launcher.md): Settings > Launcher with pools (`tart` for macOS VMs on Macs, at most 2 per Mac; `nutanix` for Windows/Linux clones; `arc` for an existing runner scale set, reported only) and sources (`github` org or repo with an App, or `shipops`, the build queue), each checked when saved. ShipOps keeps a record of launcher VMs, and `shipops launcher` shows the pools (slots in use, warm VMs), the sources and the live VMs. Nothing is started yet; the tart provider and the GitHub source come next.
+- Launcher, phase 1 part 2: the `tart` provider. Over SSH with ShipOps' launcher key (`shipops launcher key` prints it for the Mac's launcher account), ShipOps clones the template, runs the VM headless and bridged (an address on the LAN), waits for its address, and deletes it afterwards. Each tick it keeps `warm` VMs booted within the slots (at most 2 per Mac). The sweep deletes `launcher-*` VMs that ShipOps has no record of, closes records whose VM is gone, and recycles warm VMs older than 24 h. The GitHub source, which hands a warm VM to a queued job, comes next.
+- Build logs (request #91: "build failures are running blind").
+  - While a build runs, ShipOps copies its log from the builder every tick, then the rest once it ends. The log survives a time-limit kill or a builder that goes away, and it is kept on the ShipOps host (cut at 50 MB).
+  - On a project VM, `shipops build-log <n>` (`--tail N`, `--follow` while it runs) shows a project's own build logs, with secrets redacted.
+  - A failed build's message now carries the last 100 lines (was 20) and the `build-log` command.
+- Launcher, phase 2: the `nutanix` provider for Windows and Linux. It clones the pool's template VM in Prism, giving each clone a free address from the pool's reserved `ips`, waits for the clone task, powers on, and waits for SSH as the template's admin account. A clone is warm until a job takes it, and is powered off and deleted afterwards. The sweep deletes leftover clones and closes records whose VM is gone; warm VMs are recycled after 24 h. Pool settings need `subnet`, `ips` and the launcher's Prism `login`. GitHub jobs on Windows pools start the runner as the template's job account, in its desktop session; the JIT config is never on a command line. The clone request shapes follow VMM v4 and are to be checked live on the first run.
+
+### Changed
+- One word per release: the owner's `release X` (valid an hour) also covers that release's version PR (`Release X` on a `shipops/<project>/` branch) and ShipOps' deploy PR for X. The agent merges both itself, with the usual checks (green CI, the head that was shown). Build PRs and everything else still need `merge N`. The agent guide describes the one-word flow.
+- `shipops publish` from a project VM without the owner's word no longer just refuses. It does a dry run and, if the scans are clean, puts "publish <project>" on the owner's list (one request, reused if asked again) with the summary. The owner approves with `run publish <project> --yes` in the steward session. A dry run with findings is refused, with the first finding named. The agent guide says to do this rather than ask the owner to type `publish`.
+- Runner labels are generic: `ci-linux`, `ci-macos`, `ci-windows`. ShipOps' own CI reads `RUNNER_LINUX`; the launcher plan and settings examples use the same names.
+
+### Fixed
+- Build queue: the poll reads a job's log once. It used to read it twice (result lines, then the tail), so a job finishing between the two reads could be reported as done with no results. This also fixes a test that failed now and then.
+- `gh` on a project VM: a VM brought in with its own `gh auth login` (an adopted VM, e.g. acme) keeps using that login instead of being switched to the gate's project token. An explicit `GH_TOKEN`/`GITHUB_TOKEN` is passed through, and `SHIPOPS_GH=gate|own` forces either. VMs without a stored login use the gate's token as before.
+- sync-context writes the `Host shipops-gate` entry on a VM that lacks it (sdk-forge could not reach the gate), and an unchecked ssh that fails without output now reports `[exit N] <error>` instead of an empty "no answer".
+
+## 0.3.31 (15 Dec 2026)
+
+### Added
+- Builders can share a machine with a GitHub Actions runner. `busy_file` is the file the runner orchestrator writes while a job runs; ShipOps' next build waits while it exists. `lock_file` is a file ShipOps writes while a build runs and removes when it ends, so the orchestrator holds off. Both work on macOS and Windows.
+
+## 0.3.30 (14 Dec 2026)
+
+### Added
+- project.yaml `secrets:` (the app's Vault path `secret/k8s/<cluster>/<app>`):
+  - Keys may be written as the app reads them, e.g. `VULTR_API_KEY`. Before, only lower_snake_case was accepted.
+  - `generate: hex32` makes ShipOps create 32 random bytes as hex; `urlsafe<N>` is also accepted. `generate: true` stays as before.
+- `shipops secrets <project> --adopt --yes`, on the owner's word, takes over the project's own Vault path when it was written by hand. ShipOps records the key names and from then on only adds missing keys there; it never changes or removes existing ones.
+
+With these, a request like "generate a token in Vault" becomes a `secrets:` entry with `generate: hex32`. The owner approves with `run secrets <project> --yes`, and nobody runs openssl.
+
+### From 0.3.29 (never tagged)
+
+### Added
+- Test machines: a builder of kind `test` (Settings > Builders) is a VM that is reset to a clean recovery point before and after every job, for clean-install tests. Its settings give `os` and the Prism VM, recovery point and login (Vault refs).
+  - A project target names the machine and a `script:`. Only that file, taken from the ref, runs as the runner, using the usual detached Windows/macOS job.
+  - When a `lock_users` account (e.g. the owner's RDP user) is logged in, the next job waits.
+  - If a reset fails, the machine goes out of service: no job runs on it again, and a request goes to the owner. `shipops builder <name> ok --yes` puts it back.
+
+## 0.3.28 (14 Dec 2026)
+
+### Fixed
+- Publish also carries over the newest release tag when the published commit is a later one but only left-out paths changed since the tag (e.g. a `project.yaml`-only commit after `release`). The public copy is then identical to that release, and its release workflow runs. Running publish again on an unchanged copy adds the missing tag.
+
+## 0.3.27 (14 Dec 2026)
+
+### Added
+- `shipops infra apply <repo> <PR> [<stack> "<summary>"]` applies a merged infra PR.
+  - It checks that the PR is merged and reads its `hack/apply-reviewed <stack> "<N to add, N to change, N to destroy>"` lines.
+  - The owner approves in chat: the steward runs `--yes` only on the owner's `run`.
+  - For each stack, in the order the PR lists them, it starts the Job that the GitOps repo pins in `platform/core/iac/infra-apply.yaml`. That Job applies only when the plan matches the approved summary exactly. ShipOps never holds the apply credentials.
+  - It reports each Job's last log line, stops at the first failure, and records the PR as applied when every stack succeeds.
+- New Settings section "Infra applies": `operator.infra_apply_image` (the image with its digest) and `operator.infra_apply_cluster` (empty means the cluster ShipOps runs in, with its own ServiceAccount).
+
+## 0.3.26 (14 Dec 2026)
+
+### Added
+- `shipops doctor` (and the Settings health list) checks that ShipOps' Vault login can read the `needs.secrets.allowed` paths. When it can't, the fix names the exact policy rule, e.g. `path "secret/data/k8s/edge/*" { capabilities = ["read"] }`, so a missing permission shows up before an approval fails.
+
+### Fixed
+- An owner's `run <command>` now counts at up to 300 characters, e.g. a `settings set` with a list value. Before, any message over 80 characters was ignored, so the gate kept asking for a word the owner had already sent. `merge`, `release` and `publish` keep the 80-character limit.
+
+## 0.3.25 (14 Dec 2026)
+
+### Fixed
+- `needs.secrets`: ShipOps now reads the allowed Vault paths with its own login (the AppRole). Before, it looked for a separate Vault token that isn't set, so the copy failed with "no Vault token". ShipOps' Vault policy must allow reading those paths.
+
+## 0.3.24 (14 Dec 2026)
+
+### Added
+- `needs.secrets` in project.yaml copies Vault values to the project VM, e.g. a cloud API key for test servers: `secrets: [{vault: <path>, key: <NAME>, as: <ENV_NAME>}]`.
+  - The values land in `~/.config/shipops/secrets.env` (0600) on the VM.
+  - Only paths under the new setting `needs.secrets.allowed` (Settings > Needs) can be used; `{project}` stands for the project's name, e.g. `k8s/edge/{project}`.
+  - Each new set waits for the owner's approval on the dashboard, a new `approve` step that works like downtime approval but doesn't stop the VM.
+  - After approval, ShipOps delivers the values again whenever it re-plans and a value has changed in Vault. Removing the entry deletes the file.
+  - Values are never logged or audited: only names, and fingerprints to detect changes.
+
+## 0.3.23 (14 Dec 2026)
+
+### Fixed
+- When a request is handed over, the handler is told. A handler that is a ShipOps project (e.g. the steward) gets the request in its VM inbox, and an idle agent is woken, with what to do: take it and finish it, or pass it on at once saying why. The same happens on `request-pass`. Before this, handovers were silent, so requests sat with each handler until they timed out and landed with the owner. The audit records whether the handler was told.
+
+## 0.3.22 (13 Dec 2026)
+
+### Added
+- Publish carries release tags over. When the published commit has a `vX.Y.Z` tag in the private repo (from `shipops release`), publish puts the same tag on the public copy's new main. The public repo's own tag-triggered workflows then run there (GitHub releases, installer downloads). Running publish again adds the tag when the copy already matches. A tag that already exists on the public copy is never moved.
+- A project can set its own publish settings in project.yaml: `publish: {name, account, exclude}`. `name` is the public repo's name, `account` must be one of the owner's accounts, and `exclude` lists paths left out of the public copy. Nobody has to edit Settings for this anymore. Settings `publish.projects` still takes priority for each key, and exclusions from both are combined.
+- The publish exclusions also apply to `shipops scan` and to the merge check, and the agent guide documents the `publish:` block.
+- `shipops settings show [key]` and `shipops settings set <key> <value> [--yes]` (`--clear` to empty it): the Settings page's fields from the command line, checked the same way as the page. A key one level under a per-project YAML field (e.g. `publish.projects.satmux`) changes only that entry. Without `--yes` it shows the current and new value. The steward may run it; `--yes` needs the owner's `run <command>`. Fields that decide who may run what (operator access, steward) are changed on the page only.
+
+### Fixed
+- `shipops merge` can merge a project's publish PR in its public copy (e.g. `merge satmux-go 2 <sha>`, or `quinneydavid/satmux-go`). The gate reaches the repo through the owner's public account. Only `shipops-publish/...` branches merge there, with the same checks as any other merge (the owner's word, green CI, an unchanged head).
+- Settings > Requests has fields for the handler settings from 0.3.21: handlers in turn, minutes before the next handler, minutes before the owner.
+- With the steward as a handler, `shipops requests` and the overview no longer describe it as an extra that "can take ShipOps changes too".
+
+## 0.3.21 (13 Dec 2026)
+
+### Changed
+- Requests go to handlers in turn (Settings > Requests `handlers`, e.g. the steward, then a lab bot): an open request moves to the next handler after `requests.handover_minutes` (30) untaken, or at once when its handler has shown no sign of life for 6 h; after the last handler it waits for the owner once `requests.owner_after_minutes` (120) have passed since it was filed. Without `handlers`, nothing changes.
+- New state `waiting-owner` (`shipops request-wait <id> --note "what the owner must do"`): never goes back to open, shows under Needs you and in the overview.
+- `shipops request-pass <id> --note "why"`: a handler that can't do a request hands it to the next handler, or the owner. It is never closed for that.
+- `shipops requests --for owner [--json]`: only what waits for the owner, for a notification script.
+- The operator door allows `request-pass`, `request-wait` and `needs` by default (also `request-pass` / `request-wait` for the steward).
+- Operator notes: `shipops note <kind>:<name> "<fact>"`, `shipops notes [topic]`, `shipops note-rm <id>`. Facts a request handler learned about a builder, host or service, kept by ShipOps. `shipops requests -v` shows the notes for the topics each request mentions, so every handler starts from the same facts instead of its own memory. Secret values are refused. Allowed through the operator door and for the steward.
+- The operator door names the operator (`gate-cli:<label>`) on what it does: requests taken, passed or noted through it no longer show as a generic "operator".
+- Requests now say who handles them. When Settings > Requests has no name, the operator is shown by the name it acts under (e.g. "opsbot (the lab operator)").
+- New setting `requests.operator_about`: where the operator runs and what it can do. Project agents see it when they file a request and in `shipops requests`, and it shows in the overview.
+- `shipops requests` and the overview also say that the steward can take ShipOps changes but cannot reach other machines.
+
+- The steward VM can be the operator: set `requests.operator_name` to the steward project's name. Its own actions then count as the operator being active.
+
+### Added
+- New command `shipops builder <name> status|logs|restart` manages a shared builder's GitHub Actions runner over ShipOps' builder key. Status and logs run at once. Restart needs `--yes`, which the steward runs only on the owner's `run`. The per-builder setting `runner: {dir, status, logs, restart}` overrides the defaults (`svc.sh` on macOS, the `actions.runner.*` service on Windows).
+
+### Fixed
+- The steward's request notes no longer count as the operator being active, so "last seen" is the operator's own.
+- Windows builders: a build could never start for a builder user that isn't an administrator ("start failed:"), because WMI refuses a non-admin who logged in over SSH. ShipOps now starts the job as a one-off task in the builder user's desktop session, so the build can also open app windows. The builder user must be logged in at the console (autologon); if not, the build fails at once and says so.
+
+## 0.3.20 (12 Dec 2026)
+
+### Added
+- `shipops scan` on a project VM runs the publish scans on the repo's files: secrets, private IPs, `*.lan` names and `publish.forbidden` patterns. It lists the file and line of each finding, grouped by how to fix it.
+- Merge gate: for a project that is public, has a public copy or has a `publish.projects` entry, `shipops merge` refuses a PR whose added lines contain an internal name. Lines already on main are not checked.
+- The agent guide for public repos now says where real addresses belong, which placeholder addresses to use in tests and docs, and to run `shipops scan` before opening a PR.
+- Publish: per-project settings `publish.projects.<name>` (`to: account[/repo]`, `exclude: [paths]`), on Settings > Publishing. `--to` still wins.
+
+### Fixed
+- Publish: the internal-name scan honours the repo's own `.gitleaks.toml` allowlists (paths + regexes), as gitleaks does.
+
+## 0.3.19 (12 Dec 2026)
+
+### Changed
+- `shipops request` now checks a request before filing it. When project.yaml `needs:` covers the ask (KVM, vCPU,
+  memory, disk, storage, routes, network paths, or a service another project provides), it refuses and prints the
+  `needs:` line to add with that need's current status, for example "vm.kvm: waiting for the owner's approval on the
+  dashboard". A request for access to another project's repository is refused and points to `needs.provides` and
+  `needs.integrations`.
+- Asking for the same thing again adds a note to the matching request instead of creating a new one. This applies to
+  an open request or one updated in the last 7 days; a closed one is reopened.
+- Project agents can push changes to `.github/workflows` again: the GitHub token a project VM gets now includes the
+  workflows permission.
+
+### Fixed
+- After `shipops apply --yes --allow-downtime` or an approval on the dashboard, the steps that were applied no longer
+  show as waiting on the owner until the next background check.
+
 ## 0.3.18 (11 Dec 2026)
 
 ### Added

@@ -37,6 +37,7 @@ LABELS = {"commit": "Commit", "pr": "Pull request", "ci": "Checks", "image": "Im
 STATES = ("pending", "running", "passed", "failed", "skipped")
 DEFAULT_TAGS = ("{sha}", "{short}", "sha-{short}")
 POLL_SECONDS = 60
+CONFLICT_RECHECK = 900
 
 FAIL_CONCLUSIONS = {"failure", "cancelled", "timed_out", "action_required", "startup_failure", "stale"}
 OK_CONCLUSIONS = {"success", "neutral", "skipped"}
@@ -276,6 +277,8 @@ def summary(p: dict | None) -> dict[str, Any] | None:
             "updated": p.get("updated"), "stages": {k: (by.get(k) or {}).get("state") for k in STAGES},
             "ci_failing": ci.get("failing") if ci.get("state") == "failed" else None,
             "ci_link": ci.get("link") if ci.get("state") == "failed" else None,
+            "ci_finished": ci.get("finished") if ci.get("state") in ("passed", "failed") else None,
+            "conflicts": p.get("conflicts"),
             "image_tag": (by.get("image") or {}).get("tag"), "revision": (by.get("deploy") or {}).get("revision")}
 
 
@@ -298,6 +301,7 @@ def build(facts: dict[str, Any], prev: dict | None = None, now: float | None = N
     st["live"] = live_stage(facts.get("live"))
     out = assemble(st, sha, prev, now)
     out["repo_url"] = facts.get("repo_url")
+    out.update({k: facts[k] for k in ("conflicts", "conflict_checks") if facts.get(k) is not None})
     return out
 
 
@@ -348,7 +352,37 @@ def _short_error(exc: BaseException) -> str:
     return f"{type(exc).__name__}: {str(exc)[:120]}"
 
 
-def collect_github(gh: Any, repo: str, branch: str | None = None) -> dict[str, Any]:
+def collect_conflicts(gh: Any, name: str, branch: str, pulls: list[dict], main_sha: str | None,
+                      prev: dict | None = None, now: float | None = None) -> dict[str, Any]:
+    """How many of the listed open pull requests conflict with the default branch.
+
+    The list already read for the pipeline carries no merge state, so each open pull request needs one read of its
+    own. An answer holds for one pair of commits: keep it until either side moves, or for CONFLICT_RECHECK at most.
+    GitHub answers null while it still computes. Then the count is unknown, never zero."""
+    now = time.time() if now is None else now
+    known, checks, total = (prev or {}).get("conflict_checks") or {}, {}, 0
+    try:
+        for pr in pulls or []:
+            if pr.get("state") != "open" or (pr.get("base") or {}).get("ref") != branch:
+                continue
+            key, pair = str(pr["number"]), [(pr.get("head") or {}).get("sha"), main_sha]
+            last = known.get(key)
+            if last and last["pair"] == pair and 0 <= now - last["at"] < CONFLICT_RECHECK:
+                checks[key] = last
+                continue
+            one = gh.pr(name, pr["number"]) or {}
+            if type(one.get("mergeable")) is bool and (one.get("head") or {}).get("sha") == pair[0]:
+                checks[key] = {"pair": pair, "at": now, "conflict": not one["mergeable"]}
+            else:
+                total = None
+    except Exception:  # noqa: BLE001 - an unread pull request leaves the count unknown, the pipeline still shows
+        total = None
+    if total is not None:
+        total = sum(c["conflict"] for c in checks.values())
+    return {"conflicts": total, "conflict_checks": checks}
+
+
+def collect_github(gh: Any, repo: str, branch: str | None = None, prev: dict | None = None) -> dict[str, Any]:
     name = repo.split("/")[-1]
     try:
         branch = branch or gh.repo_info(name).get("default_branch") or "main"
@@ -359,7 +393,8 @@ def collect_github(gh: Any, repo: str, branch: str | None = None) -> dict[str, A
         commit = head if sha == head.get("sha") else gh.commit(name, sha) if sha else None
         return {"repo_url": f"https://github.com/{repo}", "pulls": pulls, "main_sha": head.get("sha"),
                 "commit": commit, "check_runs": gh.check_runs(name, sha) if sha else [],
-                "statuses": gh.statuses(name, sha) if sha else []}
+                "statuses": gh.statuses(name, sha) if sha else [],
+                **collect_conflicts(gh, name, branch, pulls, head.get("sha"), prev)}
     except Exception as exc:  # noqa: BLE001 - shown as a skipped stage
         return {"repo_url": f"https://github.com/{repo}", "github_error": f"GitHub not reachable: {_short_error(exc)}"}
 
@@ -500,7 +535,7 @@ def collect(row: dict, settings: Any, gh_factory: Callable[[], Any] | None, prev
             gh, facts = None, {"repo_url": f"https://github.com/{pcfg['repo']}",
                                "github_error": f"GitHub App not available: {_short_error(exc)}"}
         if gh is not None:
-            facts = collect_github(gh, pcfg["repo"], pcfg["branch"])
+            facts = collect_github(gh, pcfg["repo"], pcfg["branch"], prev)
     sha = None if facts.get("github_error") else tracked_change(facts.get("pulls"), facts.get("main_sha")).get("sha")
     secret = settings.secret if settings else (lambda ref: "")
     facts["image"] = collect_image(cfg, pcfg, sha, secret, opener)

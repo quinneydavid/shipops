@@ -30,11 +30,11 @@ class FakeDSM(synology.DSM):
 
 def test_share_and_rule_are_idempotent():
     d = FakeDSM()
-    assert d.create_share("survival", "/volume2", "ShipOps survival: content") is True
-    assert d.create_share("survival", "/volume2", "x") is False
-    assert d.nfs_allow("survival", "198.18.1.240", {"privilege": "rw"}) is True
-    assert d.nfs_allow("survival", "198.18.1.240", {}) is False
-    r = d.rules["survival"][0]
+    assert d.create_share("garden", "/volume2", "ShipOps garden: content") is True
+    assert d.create_share("garden", "/volume2", "x") is False
+    assert d.nfs_allow("garden", "198.18.1.240", {"privilege": "rw"}) is True
+    assert d.nfs_allow("garden", "198.18.1.240", {}) is False
+    r = d.rules["garden"][0]
     assert (r["client"], r["privilege"], r["security_flavor"]["sys"]) == ("198.18.1.240", "rw", True)
 
 

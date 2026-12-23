@@ -11,19 +11,33 @@ command that changes infrastructure also has a dry run.
 
 ## Screenshots
 
-Shown with the built-in sample data (`shipops dashboard --demo`).
+Every picture shows made-up sample data. For the dashboard, run `shipops dashboard --demo`.
 
 **Home**: what needs you, which agents are working, and the release pipeline.
 
 ![The ShipOps home page, with the items that need the owner and the projects that are working now](docs/screenshots/dashboard.png)
 
-**War Room**: every project as a base on a live 3D map. It can also run as a laptop screensaver.
-
-![The War Room: projects shown as bases on a 3D map, with live counters and a news ticker](docs/screenshots/war-room.png)
-
 **Builds**: each release from tag to live, with the step it waits on.
 
 ![The Builds page, with releases under way and recent results](docs/screenshots/builds.png)
+
+### The War Room
+
+The same projects as a strategy game: each one is a base on a live 3D map. Nothing on it is decoration that pretends to be news: a fight, a
+fire or a convoy starts only when a real reading says so. It runs in the browser, as a TV channel and as a laptop
+screensaver.
+
+![The War Room from above: four walled bases with projects in them, a river, a harbour and the machines' ground in the west](docs/screenshots/war-room.jpg)
+
+| | |
+| --- | --- |
+| ![Machines attack a wire fence guarded by riflemen, under a sign with three counts](docs/screenshots/tour/fence.jpg) | ![Two trench lines face each other, with two merge conflicts named between them](docs/screenshots/tour/front.jpg) |
+| **The outer fence**: blocked traffic, refused logins and serious alerts from [Wazuh or VictoriaLogs](docs/war-room-defence.md#the-outer-fence) | **The front line** moves with the share of commits that passed their checks. Merge conflicts are fought over by name. |
+| ![Two bases at night with their floodlights shot out, under signs that say Storage down](docs/screenshots/tour/outage.jpg) | ![A gantry crane at a harbour quay beside stacked containers](docs/screenshots/tour/harbour.jpg) |
+| **An outage**: storage is down, so the bases that live on it go dark | **The harbour**: a new image arrives by ship, and a published project leaves by ship |
+
+More: [feed and token pressure](docs/war-room-feed.md), [defence](docs/war-room-defence.md),
+[close-up camera](docs/war-room-closeups.md), [voices](docs/war-room-speech.md).
 
 ## Requirements
 
@@ -45,6 +59,9 @@ Shown with the built-in sample data (`shipops dashboard --demo`).
 - `shipops health`: checks the agent login on every VM (logged in, subscription not API billing, days left).
 - `shipops session <name>`: starts Remote Control named after the project.
 - `shipops stop|start <name>`, `shipops capacity`, `shipops list|status`.
+- Idle VMs shrink at night and power off after three idle days (`autoscale.cold_days`). VMs that serve something stay on.
+- The launcher runs CI jobs in fresh macOS, Windows and Linux machines that are deleted after the job.
+- Releases follow the owner's word in the session, from the version tag through the image and the deploy PR to live.
 
 ## Settings
 
@@ -158,10 +175,36 @@ demand on an NVIDIA GPU.
 - `shipops tv serve`: always-on, tiny. `GET /tv/stream.m3u8` answers at once with a pre-rendered tuning loop,
   starts the renderer, switches to the live segments when they are ready (about 10-20 s), and stops the renderer
   after 5 minutes without playlist or segment requests. Also `/tv/seg/...`, `/tv/status`, `/healthz`.
-- `shipops tv render` (started by serve): headless Chromium opens the War Room in broadcast mode
-  (`<dashboard>/#/war?broadcast=1`) at 1920x1080 with ANGLE on Vulkan (GL/EGL as the fallback), CDP screencast
-  frames go to ffmpeg 7.1.x `h264_nvenc`, 1080p30, 4 Mbps, 2 s segments. Audio in v1 is a silent track.
-- `shipops tv check`: one-shot GPU check against the built-in demo War Room (renderer string, fps, segments).
+- `shipops tv render` starts Chromium in broadcast mode at `#/war?broadcast=1`. The GPU renders the scene
+  directly at the selected resolution. The stream uses H.264, AAC and two-second segments by default.
+  Pictures leave the page by the DevTools screencast. `SHIPOPS_TV_CAPTURE=auto` uses tab capture instead: a helper
+  tab on 127.0.0.1 hands raw pictures to ffmpeg, so a detailed scene costs no more than a plain one, and each
+  drawing of the scene is shown once ([how](docs/war-room-draw-rate.md)). If that does
+  not start within 20 seconds, or dies, the screencast takes over and the log says why.
+  If the browser itself dies during tab capture, the renderer restarts behind the tuning loop and uses the
+  screencast; a renderer started ten minutes later or more tries tab capture again.
+- The renderer keeps under three quarters of its container's memory limit. Above that it starts the capture
+  afresh. If that does not help it exits, and `serve` starts a new one while the tuning loop plays. The capture
+  needs `/dev/shm` of at least 256 MiB to stay off `/tmp`; the example manifest mounts 1 GiB.
+- `shipops tv check --profile native --seconds 60` checks the GPU, the 1920×1080 canvas, the encoder and
+  HLS output. Run this on the TV worker with the updated dashboard. For a demo, leave the kiosk URL unset.
+  A pass needs at least 28.5 new frames per second and at most 5% repeats. The check runs the channel's own
+  path, sound included, and counts the different pictures in the finished video. It prints the capture method
+  it used, why if it fell back, and the CPU and memory it took. It cannot measure the viewer's display or network.
+- Choose `SHIPOPS_TV_PROFILE=native` on the TV service after a successful check under representative load.
+  Native fixes the output at 1080p30, 8 Mbps and two-second segments. It uses the matching
+  tuning loop baked into the updated image. The standard profile keeps individual stream settings and
+  the lighter 720p defaults. `peak_triangles` and `peak_calls` help compare scenes on the same GPU.
+- Add `&quality=full` to the kiosk URL (`#/war?broadcast=1&quality=full`) to stream the desktop picture: detailed
+  models, contact shadows, glow and smooth edges. If the GPU cannot hold the frame rate for about 16 seconds, the
+  page drops the contact shadows first, then the other effects, and logs it. Restarting the renderer tries again.
+- For a delayed programme, use `shipops tv check --profile relay --seconds 60` and
+  `SHIPOPS_TV_PROFILE=relay` on the service. This uses native video settings. After the first snapshot
+  the director has four seconds to move to the next confirmed event. The scene, captions and sound
+  start together. The station holds three additional two-second segments of muxed audio and video to
+  ride out short stalls. `/tv/status` reports the available buffer in seconds. The picture shows
+  the time the displayed feed was received. Polling, encoding and player buffering add their own delay.
+  A prolonged GPU slowdown still needs a lighter workload. The interactive map remains immediate.
 - `deploy/tv/Dockerfile`: the image (Chromium, ffmpeg 7.1.x, the NVIDIA Vulkan/EGL ICD files, non-root).
   Build from the repo root: `docker build -f deploy/tv/Dockerfile -t <registry>/shipops-tv:<tag> .`
 - `deploy/tv/k8s/`: example manifests (namespace with Pod Security restricted, lowest priority class,
@@ -177,8 +220,10 @@ Settings come from the environment (the container) or `tv.stream.*` in `shipops.
 | kiosk request headers, values are secret references | `SHIPOPS_TV_KIOSK_HEADERS` (`Name=env:VAR;...`) | none |
 | encoder | `SHIPOPS_TV_ENCODER` | `h264_nvenc` (`libx264` without a GPU) |
 | GL mode | `SHIPOPS_TV_GL` | `auto` (vulkan, then gl-egl) |
+| how pictures leave the page | `SHIPOPS_TV_CAPTURE` | `screencast`; `auto` is `tab`, then `screencast` |
 | idle timeout (s) | `SHIPOPS_TV_IDLE` | `300` |
-| size, rate, bitrate, segment | `SHIPOPS_TV_WIDTH/HEIGHT/FPS/BITRATE/SEGMENT` | 1920, 1080, 30, `4M`, 2 |
+| profile | `SHIPOPS_TV_PROFILE` | `standard` by default, `native` or `relay` for 1080p30 |
+| standard size, rate, bitrate, segment | `SHIPOPS_TV_WIDTH/HEIGHT/FPS/BITRATE/SEGMENT` | 1280, 720, 30, `4M`, 2 |
 | CORS origin (when the dashboard is on another origin) | `SHIPOPS_TV_CORS_ORIGIN` | none |
 
 The dashboard's TV button appears on the War Room when `tv.stream_url` (or `SHIPOPS_TV_STREAM_URL`) is set, for

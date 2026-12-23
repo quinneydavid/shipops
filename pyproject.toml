@@ -1,6 +1,6 @@
 [project]
 name = "shipops"
-version = "0.3.18"
+version = "0.3.94"
 description = "One VM per coding project: from idea to deployed app with an AI coding agent"
 license = {text = "Apache-2.0"}
 requires-python = ">=3.11"
@@ -21,7 +21,7 @@ build-backend = "setuptools.build_meta"
 packages = ["shipops"]
 
 [tool.setuptools.package-data]
-shipops = ["web/static/**/*", "screensaver/*"]          # everything the dashboard serves, nested folders included (vendor/three-addons, models)
+shipops = ["web/static/**/*", "screensaver/*", "guides/*"]          # everything the dashboard serves, nested folders included (vendor/three-addons, models)
 
 [tool.pytest.ini_options]
 pythonpath = ["."]       # `uv run pytest` and `python -m pytest` both find tests/

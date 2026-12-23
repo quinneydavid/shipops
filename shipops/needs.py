@@ -16,7 +16,8 @@
     gpu: {priority: normal, on_demand: true}                           # a GPU slot: low | normal | high
     models:                                                            # models the app needs
       - {name: whisper-large-v3-turbo, kind: stt}                      # llm | tts | stt | embeddings | other
-      - {name: some-org/some-model, kind: other, source: https://huggingface.co/some-org/some-model, size_gib: 8}
+      - {name: some-org/some-model, kind: other, source: https://huggingface.co/some-org/some-model, size_gib: 8,
+         revision: <commit SHA>, licence: apache-2.0}                  # both needed to use it in a generate GPU job
     connections:                                                       # who may talk to whom
       - {allow_from: smokehouse, port: 8080}                          # another project, a namespace (ns:media), lan or a CIDR
       - {allow_to: ns:ai, port: 4000}                                  # another project, a namespace, host:port or a CIDR
@@ -99,6 +100,8 @@ class Item:
             return f"integration: {d['service']}" + (f" ({d['params']})" if d.get("params") else "")
         if self.kind == "request":
             return f"request to the owner: {d['text']}"
+        if self.kind == "secrets":
+            return "secrets from Vault on the VM: " + ", ".join(f"{e['as']} ({e['vault']})" for e in d["entries"])
         if self.kind == "provides":
             return f"provides {d['service']} on :{d['port']} to other projects (keys in {d['keys_file']})"
         if self.kind == "kvm":
@@ -112,7 +115,7 @@ def _item(item_kind: str, item_key: str, /, **spec: Any) -> Item:
     return Item(item_kind, item_key, tuple(sorted((k, tuple(v) if isinstance(v, list) else v) for k, v in spec.items())))
 
 
-def resolve(raw: dict | None, settings=None) -> list[Item]:
+def resolve(raw: dict | None, settings=None, project: str | None = None) -> list[Item]:
     """Pure: validate `needs:` and turn it into concrete items using the storage policy from settings.
     Raises NeedsError listing every problem."""
     raw = raw or {}
@@ -122,7 +125,7 @@ def resolve(raw: dict | None, settings=None) -> list[Item]:
     items: list[Item] = []
     get = (lambda k, d=None: settings.get(k, d)) if settings else (lambda k, d=None: d)
     unknown = set(raw) - {"runtime", "storage", "network", "route", "llm", "links", "gpu", "models", "connections",
-                          "integrations", "requests", "provides"}
+                          "integrations", "requests", "provides", "secrets"}
     if unknown:
         problems.append(f"unknown needs: {', '.join(sorted(unknown))}")
     rt = raw.get("runtime") or {}
@@ -253,7 +256,7 @@ def resolve(raw: dict | None, settings=None) -> list[Item]:
         items.append(_item("llm", "llm", models=m))
         if not any(i.kind == "flow" and i.get("dst") == "llm" for i in items):
             items.append(_item("flow", "out:llm", src="runtime", dst="llm", port=None))
-    items += _extended(raw, kind, get, problems)
+    items += _extended(raw, kind, get, problems, project)
     if any(i.kind == "storage" and i.get("tier") == "nfs" for i in items) and \
             not any(i.kind == "flow" and i.get("dst") == "storage" for i in items):
         items.append(_item("flow", "out:storage", src="runtime", dst="storage", port=None))   # NFS implies the flow
@@ -267,7 +270,7 @@ MODEL_KINDS = ("llm", "tts", "stt", "embeddings", "other")
 TARGET_RE = re.compile(r"^(ns:[a-z0-9-]{1,63}|lan|internet|[a-z][a-z0-9-]{1,62}|\d{1,3}(\.\d{1,3}){3}(/\d{1,2})?|[a-z0-9.-]+:\d{1,5})$")
 
 
-def _extended(raw: dict, kind: str, get, problems: list[str]) -> list[Item]:
+def _extended(raw: dict, kind: str, get, problems: list[str], project: str | None = None) -> list[Item]:
     """gpu, models, connections, integrations, requests (validated; provisioned by apply.py)."""
     import hashlib
     items: list[Item] = []
@@ -302,6 +305,12 @@ def _extended(raw: dict, kind: str, get, problems: list[str]) -> list[Item]:
         spec = {"name": m["name"], "model_kind": mk}
         if m.get("source"):
             spec["source"] = str(m["source"])[:300]
+        if m.get("revision") is not None:
+            spec["revision"] = str(m["revision"])
+            if not re.fullmatch(r"[0-9a-f]{40}", spec["revision"]):
+                problems.append(f"model {m['name']}: revision is the full commit SHA of the model repository")
+        if m.get("licence") or m.get("license"):
+            spec["licence"] = str(m.get("licence") or m["license"])[:100]
         if m.get("size_gib") is not None:
             try:
                 spec["size_gib"] = int(m["size_gib"])
@@ -350,6 +359,11 @@ def _extended(raw: dict, kind: str, get, problems: list[str]) -> list[Item]:
     problems += pp
     for o in offered:
         items.append(_item("provides", o["service"], **o))
+    from . import vmsecrets
+    sec, sp = vmsecrets.validate(raw.get("secrets"), list(get("needs.secrets.allowed") or []), project or "{project}")
+    problems += sp
+    if sec:
+        items.append(_item("secrets", vmsecrets.refs_id(sec), entries=sec))
     for r in raw.get("requests") or []:
         t = str(r).strip()
         if not 5 <= len(t) <= 500:
@@ -412,14 +426,21 @@ def from_json(rows: list | None) -> list[Item]:
     return [Item(k, key, tuple((a, tuple(b) if isinstance(b, list) else b) for a, b in spec)) for k, key, spec in rows or []]
 
 
-def from_repo(gh, repo: str, ref: str = "main") -> dict:
-    """The `needs:` section of project.yaml in the repo at `ref` (a branch, tag or commit)."""
+def project_from_repo(gh, repo: str, ref: str) -> dict | None:
+    """Read a single revision so project metadata and needs refer to the same commit."""
     import yaml
     text = gh.file(repo, "project.yaml", ref)
     if text is None:
-        return {}
+        return None
     doc = yaml.safe_load(text) or {}
-    return doc.get("needs") or {}
+    if not isinstance(doc, dict):
+        raise NeedsError("project.yaml must be a mapping")
+    return doc
+
+
+def from_repo(gh, repo: str, ref: str = "main") -> dict:
+    """The `needs:` section of project.yaml in the repo at `ref` (a branch, tag or commit)."""
+    return (project_from_repo(gh, repo, ref) or {}).get("needs") or {}
 
 
 def volume(settings, speed: str) -> str | None:

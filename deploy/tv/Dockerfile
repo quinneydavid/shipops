@@ -42,7 +42,8 @@ COPY pyproject.toml README.md LICENSE /src/
 COPY shipops /src/shipops
 RUN pip install /src \
  && rm -rf /src \
- && shipops tv tuning --out /opt/shipops-tv/tuning \
+ && shipops tv tuning --profile standard --out /opt/shipops-tv/tuning \
+ && shipops tv tuning --profile native --out /opt/shipops-tv/tuning-native \
  && useradd --uid 10001 --user-group --no-create-home --home-dir /tmp --shell /usr/sbin/nologin tv
 
 USER 10001:10001

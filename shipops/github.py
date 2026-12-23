@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 import os
 import subprocess
 import time
@@ -177,11 +178,42 @@ class GitHub:
             return r.read(max_bytes).decode(errors="replace")
 
     def merge(self, repo: str, number: int, sha: str, method: str = "squash") -> dict[str, Any]:
-        return self.api("PUT", f"/repos/{self.org}/{repo}/pulls/{number}/merge",
-                        {"sha": sha, "merge_method": method})
+        path, body = f"/repos/{self.org}/{repo}/pulls/{number}/merge", {"sha": sha, "merge_method": method}
+        if method == "rebase":
+            # each commit lands with its own author (a squash is credited to whoever opened the PR: the App). GitHub
+            # answers 405 when the repo does not allow rebase merges or the branch cannot be rebased (merge commits,
+            # conflicts): squash instead
+            try:
+                return {**self.api("PUT", path, body), "method": "rebase"}
+            except GitHubError as exc:
+                if not re.search(r"-> 405", str(exc)):
+                    raise
+                why = str(exc)[-160:]
+            return {**self.merge(repo, number, sha, "squash"), "method": "squash", "rebase_refused": why}
+        try:
+            return self.api("PUT", path, body)
+        except GitHubError as exc:
+            # GitHub can answer 500 when it builds the squash message from a long PR (many commits): give it the
+            # message ourselves (title + PR number, a short body) and try once more
+            if method != "squash" or not re.search(r"-> 5\d\d", str(exc)):
+                raise
+            pr = self.pr(repo, number)
+            title = f"{(pr.get('title') or f'PR {number}').strip()[:200]} (#{number})"
+            return self.api("PUT", path, {**body, "commit_title": title,
+                                          "commit_message": f"Squashed from {pr.get('commits', '?')} commits."})
 
     def tag(self, repo: str, name: str, sha: str) -> dict[str, Any]:
         return self.api("POST", f"/repos/{self.org}/{repo}/git/refs", {"ref": f"refs/tags/{name}", "sha": sha})
+
+    def pr_patches(self, repo: str, number: int) -> list[dict]:
+        """Each file of the PR with its unified diff ('patch'; absent for binary or very large files)."""
+        out, page = [], 1
+        while True:
+            batch = self.api("GET", f"/repos/{self.org}/{repo}/pulls/{number}/files?per_page=100&page={page}") or []
+            out += [{"filename": f["filename"], "patch": f.get("patch") or ""} for f in batch]
+            if len(batch) < 100:
+                return out
+            page += 1
 
     def file(self, repo: str, path: str, ref: str = "main") -> str | None:
         try:
